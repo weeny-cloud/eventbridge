@@ -2,6 +2,8 @@
 
 Three voter processes per candidate ran on one ARM64 LinuxKit host in a 4 CPU, 2 GiB container. Both used separate state directories on the same host-backed persistent mount, the same Weeny Queue journal at `7879355`, and the same TLS receiver. Weeny EventBridge used build `597dae9`. JetStream 2.15.3 used three replicas, file storage and `sync_interval: always`. Each healthy profile ran twice with fresh state and reversed candidate order. The [raw traces and exact binary digests](arm64-linuxkit-2026-11-29.json.gz) contain every publish result and observed destination ID. [Test method](../../docs/benchmarks.md)
 
+[Follow-up performance pass and new comparative measurements](performance-pass.md)
+
 ## Healthy delivery
 
 Rates include the time from the first offered publish to the final acknowledgement or destination observation. P99 destination latency is measured from the caller starting publish to the first matching arrival. CPU is measured as average cores used by the brokers, the shared Queue, and the JetStream adapter where applicable. RSS is the peak of their aggregate resident memory. All healthy trials delivered every matched event to both destinations, with zero observed duplicates.
