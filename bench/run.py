@@ -150,7 +150,8 @@ class Weeny:
     def __init__(self, args, fixture, service, destination, stack):
         path = fixture / "config.json"
         path.write_text(json.dumps(settings(service, destination)))
-        self.members = [Node(args.eventbridge, fixture, path, f"weeny-{n}", n, snapshot_interval=20_000) for n in range(1, 4)]
+        self.members = [Node(args.eventbridge, fixture, path, f"weeny-{n}", n, snapshot_interval=20_000,
+                             delivery_concurrency=args.per_destination * 2) for n in range(1, 4)]
         for member in self.members:
             stack.callback(member.kill)
             member.start()
@@ -192,7 +193,7 @@ class JetStream:
             sys.executable, str(Path(__file__).with_name("jetstream_adapter.py")),
             "--servers", ",".join(self.servers), "--sqs-endpoint", queue.endpoint,
             "--queue", next(iter(queue.queues.values()))["url"], "--https", destination.url,
-            "--ca", str(destination.ca), "--ready", str(path / "adapter-ready"),
+            "--concurrency", str(args.per_destination), "--ca", str(destination.ca), "--ready", str(path / "adapter-ready"),
         ]
         self.path = path
 
@@ -293,7 +294,7 @@ def summarize(log, receipts, reporting, started, finished, measurements, fault, 
 
 async def trial(args, fixture):
     queue = Queue(args.queue, fixture)
-    receiver = Receiver(fixture)
+    receiver = Receiver(fixture, backlog=args.receiver_backlog, keep_alive=args.https_keep_alive)
     facts = None
     with ExitStack() as stack:
         stack.callback(queue.kill)
@@ -308,7 +309,7 @@ async def trial(args, fixture):
         if not args.fault:
             receiver.start()
 
-        details = [{"case": f"case-{n}", "paid": n % 10 != 9, "padding": "x" * args.padding}
+        details = [{"case": f"case-{n}", "paid": not args.unmatched and n % 10 != 9, "padding": "x" * args.padding}
                    for n in range(args.events)]
         batches = [details[n:n + args.batch] for n in range(0, len(details), args.batch)]
         responses = []
@@ -366,7 +367,8 @@ async def trial(args, fixture):
 
     report = summarize(responses, receipts.arrivals, receiver.arrivals, begin, finish, metrics, facts, settled)
     payload = {"backend": args.backend, "events": args.events, "offered_per_s": args.rate, "batch": args.batch,
-               "padding_bytes": args.padding, "settled": settled, "host": platform.uname()._asdict(),
+               "padding_bytes": args.padding, "per_destination": args.per_destination, "unmatched_only": args.unmatched,
+               "receiver_backlog": args.receiver_backlog, "https_keep_alive": args.https_keep_alive, "settled": settled, "host": platform.uname()._asdict(),
                "summary": report, "publishes": responses,
                "sqs_arrivals": [entry[1:] for entry in receipts.arrivals],
                "https_arrivals": [entry[1:] for entry in receiver.arrivals]}
@@ -386,12 +388,16 @@ def main():
     parser.add_argument("--events", type=int, default=300)
     parser.add_argument("--rate", type=int, default=100)
     parser.add_argument("--batch", type=int, default=10)
+    parser.add_argument("--per-destination", type=int, default=6)
     parser.add_argument("--padding", type=int, default=950)
     parser.add_argument("--timeout", type=int, default=40)
     parser.add_argument("--fault", action="store_true")
+    parser.add_argument("--receiver-backlog", type=int, help="override the TLS fixture listener backlog")
+    parser.add_argument("--https-keep-alive", action="store_true", help="use a persistent HTTP/1.1 TLS receiver")
+    parser.add_argument("--unmatched", action="store_true", help="isolate publish and rule evaluation with no destination sends")
     args = parser.parse_args()
-    if sys.platform != "linux" or not 1 <= args.batch <= 10 or args.rate < 1 or args.events < 1:
-        parser.error("use Linux, a positive event count and rate, and a batch size from 1 to 10")
+    if sys.platform != "linux" or not 1 <= args.batch <= 10 or args.rate < 1 or args.events < 1 or not 1 <= args.per_destination <= 128:
+        parser.error("use Linux, a positive event count and rate, and a batch size from 1 to 10 and a per-destination limit from 1 to 128")
     if (args.backend == "weeny" and not args.eventbridge) or (args.backend == "jetstream" and not args.nats_server):
         parser.error("provide the tested backend executable")
     args.fixture.mkdir(parents=True, exist_ok=False)

@@ -11,21 +11,24 @@ use tokio::task::JoinSet;
 pub async fn run(engine: Engine, config: Arc<Config>, client: reqwest::Client, concurrency: usize) {
     let mut workers = JoinSet::new();
     let per_destination = concurrency / 2;
+    let mut outcomes = Vec::with_capacity(concurrency);
     loop {
         while let Some(result) = workers.try_join_next() {
-            if let Err(error) = result {
-                eprintln!("Delivery worker exited: {error}");
-            }
+            collect(result, &mut outcomes);
         }
-        let capacity = concurrency.saturating_sub(workers.len());
-        if capacity != 0
+        let capacity = concurrency - workers.len();
+        if capacity > 0
             && engine.may_dispatch()
-            && store::has_work(&engine.db, per_destination)
-                .await
-                .unwrap_or(false)
+            && (!outcomes.is_empty()
+                || store::has_work(&engine.db, per_destination)
+                    .await
+                    .unwrap_or(false))
         {
+            // Commit all observed receipts and reserve replacement work in a single log entry.
+            // If leadership changes, any uncommitted receipts are recovered by lease expiry.
             let answer = engine
-                .write(Command::Claim {
+                .write(Command::Dispatch {
+                    outcomes: std::mem::take(&mut outcomes),
                     time: model::now(),
                     limit: capacity,
                     per_destination,
@@ -37,33 +40,40 @@ pub async fn run(engine: Engine, config: Arc<Config>, client: reqwest::Client, c
                         for job in work {
                             let client = client.clone();
                             let config = config.clone();
-                            let engine = engine.clone();
                             workers.spawn(async move {
                                 let result = send(&client, &config, &job).await;
-                                let outcome = CompletionReport {
+                                CompletionReport {
                                     id: job.id,
                                     attempt: job.attempt,
                                     time: model::now(),
                                     result,
-                                };
-                                // A successor recovers an unrecorded result from the durable lease.
-                                engine.write(Command::Complete { outcome }).await;
+                                }
                             });
                         }
-                        tokio::task::yield_now().await;
                         continue;
                     }
                     Ok(_) => {}
                     Err(error) => eprintln!("Invalid delivery claim response: {error}"),
                 }
             }
+        } else if !engine.may_dispatch() {
+            outcomes.clear();
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(50)) => {},
-            Some(result) = workers.join_next() => {
-                if let Err(error) = result { eprintln!("Delivery worker exited: {error}"); }
-            }
+            _ = engine.delivery_ready.notified() => {},
+            Some(result) = workers.join_next() => collect(result,&mut outcomes),
         }
+    }
+}
+
+fn collect(
+    result: Result<CompletionReport, tokio::task::JoinError>,
+    outcomes: &mut Vec<CompletionReport>,
+) {
+    match result {
+        Ok(outcome) => outcomes.push(outcome),
+        Err(error) => eprintln!("Delivery worker exited: {error}"),
     }
 }
 

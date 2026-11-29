@@ -129,6 +129,7 @@ async fn main() -> Result<()> {
             let db = Database::open(&data_dir.join(DB_FILE))?;
             db.seed_default(&config.bus_arn("default"))?;
             check_identity(&data_dir, node_id, &config)?;
+            let _checkpoint = db.start_checkpoints(&data_dir.join(DB_FILE))?;
             let cluster = if let (Some(id), Some(token)) = (node_id, cluster_token) {
                 Some(Cluster::open(id, token, db.clone(), snapshot_interval).await?)
             } else {
@@ -137,6 +138,7 @@ async fn main() -> Result<()> {
             let engine = Engine {
                 db,
                 cluster: cluster.clone(),
+                delivery_ready: Default::default(),
             };
             let mut client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

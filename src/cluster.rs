@@ -31,11 +31,13 @@ use subtle::ConstantTimeEq;
 pub struct Engine {
     pub db: Database,
     pub cluster: Option<Cluster>,
+    pub delivery_ready: Arc<tokio::sync::Notify>,
 }
 
 impl Engine {
     pub async fn write(&self, command: Command) -> Answer {
-        if let Some(c) = &self.cluster {
+        let publishing = matches!(command, Command::Publish { .. });
+        let answer = if let Some(c) = &self.cluster {
             match tokio::time::timeout(Duration::from_secs(4), c.raft.client_write(command)).await {
                 Ok(Ok(reply)) => reply.data,
                 Ok(Err(e)) => {
@@ -63,7 +65,11 @@ impl Engine {
                     Answer::unavailable()
                 }
             }
+        };
+        if publishing && answer.status == 200 {
+            self.delivery_ready.notify_one();
         }
+        answer
     }
 
     pub async fn ready(&self) -> bool {

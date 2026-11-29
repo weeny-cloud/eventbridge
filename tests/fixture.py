@@ -143,7 +143,9 @@ class Queue(Process):
 
 
 class Receiver:
-    def __init__(self, path, bind="127.0.0.1", address="127.0.0.1"):
+    def __init__(self, path, bind="127.0.0.1", address="127.0.0.1", *, backlog=None, keep_alive=False):
+        self.backlog = backlog
+        self.keep_alive = keep_alive
         self.log = path / "https-arrivals.jsonl"
         self.cert = path / "receiver.pem"
         self.key = path / "receiver.key"
@@ -177,7 +179,12 @@ class Receiver:
         self.release = threading.Event()
 
     def start(self):
-        self.server = ThreadingHTTPServer((self.bind, self.port), Report)
+        self.server = ThreadingHTTPServer((self.bind, self.port), PersistentReport if self.keep_alive else Report,
+                                          bind_and_activate=False)
+        if self.backlog is not None:
+            self.server.request_queue_size = self.backlog
+        self.server.server_bind()
+        self.server.server_activate()
         self.server.receiver = self
         self.server.socket = self.tls.wrap_socket(self.server.socket, server_side=True)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -220,6 +227,10 @@ class Report(BaseHTTPRequestHandler):
             self.end_headers()
 
 
+class PersistentReport(Report):
+    protocol_version = "HTTP/1.1"
+
+
 def settings(queue, receiver=None):
     https = {}
     if receiver:
@@ -237,7 +248,7 @@ def settings(queue, receiver=None):
 
 
 class Node(Process):
-    def __init__(self, binary, directory, config, name, node_id=None, snapshot_interval=12):
+    def __init__(self, binary, directory, config, name, node_id=None, snapshot_interval=12, delivery_concurrency=12):
         port, cluster_port = free_port(), free_port()
         while port == cluster_port:
             cluster_port = free_port()
@@ -246,13 +257,14 @@ class Node(Process):
         self.data = directory / name
         self.log = directory / f"{name}.log"
         self.node_id = node_id
+        self.delivery_concurrency = delivery_concurrency
         self.snapshot_interval = snapshot_interval
         self.host = None
         self.client = client("events", self.endpoint)
 
     def command(self, binary, data, config):
         command = [binary, "serve", "--listen", self.endpoint.removeprefix("http://"),
-                   "--data-dir", str(data), "--config", str(config), "--delivery-concurrency", "12"]
+                   "--data-dir", str(data), "--config", str(config), "--delivery-concurrency", str(self.delivery_concurrency)]
         if self.node_id:
             command += ["--node-id", str(self.node_id), "--cluster-listen", self.cluster_url.removeprefix("http://"),
                         "--snapshot-interval", str(self.snapshot_interval)]

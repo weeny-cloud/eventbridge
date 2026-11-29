@@ -54,3 +54,14 @@ jobs:
         with:
           name: weeny-eventbridge-linux-${{ matrix.arch }}
           path: dist/
+      - name: Compare native Linux performance
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'benchmark')
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: bash bench/native.sh
+      - name: Upload native benchmark traces
+        if: always() && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'benchmark')
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-benchmark-${{ matrix.arch }}
+          path: ${{ runner.temp }}/eventbridge-performance/results/

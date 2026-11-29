@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(available,id) WHERE outcome IS NULL;
 CREATE INDEX IF NOT EXISTS deliveries_active ON deliveries(destination,available) WHERE outcome IS NULL AND lease=1;
+CREATE INDEX IF NOT EXISTS deliveries_destination_due ON deliveries(destination,available,id) WHERE outcome IS NULL;
 CREATE INDEX IF NOT EXISTS deliveries_by_event ON deliveries(event_id,id);
 CREATE INDEX IF NOT EXISTS deliveries_order ON deliveries(accepted DESC,id DESC);
 CREATE TABLE IF NOT EXISTS attempts (
@@ -90,6 +91,45 @@ impl Database {
                 .unwrap_or_else(std::sync::PoisonError::into_inner))
         })
         .await?
+    }
+
+    pub fn start_checkpoints(&self, path: &Path) -> Result<std::sync::mpsc::Sender<()>> {
+        let checkpoint = Connection::open(path)?;
+        checkpoint.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+        // Keep SQLite's automatic checkpoint as a backstop if the worker cannot keep up.
+        self.0
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_autocheckpoint=4096;")?;
+        let (stop, shutdown) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("wal-checkpoint".into())
+            .spawn(move || {
+                let mut previous = None;
+                while shutdown.recv_timeout(std::time::Duration::from_millis(150))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    let result = (|| -> rusqlite::Result<()> {
+                        let version: i64 =
+                            checkpoint.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+                        if previous != Some(version) {
+                            let (busy, frames, copied): (i64, i64, i64) = checkpoint.query_row(
+                                "PRAGMA wal_checkpoint(PASSIVE)",
+                                [],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )?;
+                            if busy == 0 && frames == copied {
+                                previous = Some(version);
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        eprintln!("WAL checkpoint failed: {error}");
+                    }
+                }
+            })?;
+        Ok(stop)
     }
 
     pub fn seed_default(&self, arn: &str) -> Result<()> {
@@ -225,6 +265,12 @@ pub enum Command {
         limit: usize,
         per_destination: usize,
     },
+    Dispatch {
+        outcomes: Vec<CompletionReport>,
+        time: i64,
+        limit: usize,
+        per_destination: usize,
+    },
     Complete {
         outcome: CompletionReport,
     },
@@ -236,6 +282,7 @@ impl std::fmt::Debug for Command {
             Self::Catalog(_) => "Catalog",
             Self::Publish { .. } => "Publish",
             Self::Claim { .. } => "Claim",
+            Self::Dispatch { .. } => "Dispatch",
             Self::Complete { .. } => "Complete",
         })
     }
@@ -288,6 +335,22 @@ pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Answer> {
             limit,
             per_destination,
         )?)?)),
+        Command::Dispatch {
+            outcomes,
+            time,
+            limit,
+            per_destination,
+        } => {
+            for outcome in outcomes {
+                complete(tx, outcome)?;
+            }
+            Ok(Answer::ok(serde_json::to_value(claim(
+                tx,
+                time,
+                limit,
+                per_destination,
+            )?)?))
+        }
         Command::Complete { outcome } => {
             complete(tx, outcome)?;
             Ok(Answer::ok(json!({})))
@@ -302,44 +365,67 @@ fn publish(
 ) -> Result<Answer> {
     let mut responses = Vec::with_capacity(entries.len());
     let mut failures = 0;
+    let mut buses = std::collections::BTreeMap::<String, Vec<PublishEvent>>::new();
+    let mut insert_event = tx.prepare_cached("INSERT INTO events VALUES(?1,?2,?3,?4)")?;
+    for entry in entries {
+        match entry {
+            Err(error) => {
+                failures += 1;
+                responses.push(serde_json::to_value(error)?);
+            }
+            Ok(entry) => {
+                insert_event.execute(params![
+                    entry.id,
+                    entry.bus,
+                    time,
+                    entry.event.to_string()
+                ])?;
+                responses.push(json!({"EventId":entry.id}));
+                buses.entry(entry.bus.clone()).or_default().push(entry);
+            }
+        }
+    }
     let mut active_rules = tx.prepare_cached(
         "SELECT arn,name,pattern FROM rules WHERE bus=?1 AND enabled=1 ORDER BY name",
     )?;
     let mut targets = tx
         .prepare_cached("SELECT id,arn,target FROM targets WHERE bus=?1 AND rule=?2 ORDER BY id")?;
-    for entry in entries {
-        let entry = match entry {
-            Err(error) => {
-                failures += 1;
-                responses.push(serde_json::to_value(error)?);
-                continue;
-            }
-            Ok(entry) => entry,
-        };
-        tx.execute(
-            "INSERT INTO events VALUES(?1,?2,?3,?4)",
-            params![entry.id, entry.bus, time, entry.event.to_string()],
-        )?;
-        let mut rules = active_rules.query([&entry.bus])?;
+    let mut insert_delivery = tx.prepare_cached(
+        "INSERT INTO deliveries(id,event_id,rule_arn,accepted,target,destination,available)
+        VALUES(?1,?2,?3,?4,?5,?6,?4)",
+    )?;
+    for (bus, events) in buses {
+        let mut rules = active_rules.query([&bus])?;
         while let Some(rule) = rules.next()? {
             let pattern: Value = serde_json::from_str(&rule.get::<_, String>(2)?)?;
-            if !pattern::matches(&pattern, &entry.event) {
+            let matches: Vec<_> = events
+                .iter()
+                .filter(|e| pattern::matches(&pattern, &e.event))
+                .collect();
+            if matches.is_empty() {
                 continue;
             }
             let rule_arn: String = rule.get(0)?;
             let rule_name: String = rule.get(1)?;
-            let mut rule_targets = targets.query(params![entry.bus, rule_name])?;
-            while let Some(target) = rule_targets.next()? {
-                let target_id: String = target.get(0)?;
-                let destination: String = target.get(1)?;
-                let target_document: String = target.get(2)?;
-                let id = auth::digest(format!("{}\0{rule_arn}\0{target_id}", entry.id).as_bytes());
-                tx.execute("INSERT INTO deliveries(id,event_id,rule_arn,accepted,target,destination,available)
-                    VALUES(?1,?2,?3,?4,?5,?6,?4)",
-                    params![id,entry.id,rule_arn,time,target_document,destination])?;
+            let mut rows = targets.query(params![bus, rule_name])?;
+            while let Some(row) = rows.next()? {
+                let target_id: String = row.get(0)?;
+                let destination: String = row.get(1)?;
+                let target: String = row.get(2)?;
+                for entry in &matches {
+                    let id =
+                        auth::digest(format!("{}\0{rule_arn}\0{target_id}", entry.id).as_bytes());
+                    insert_delivery.execute(params![
+                        id,
+                        entry.id,
+                        rule_arn,
+                        time,
+                        target,
+                        destination
+                    ])?;
+                }
             }
         }
-        responses.push(json!({"EventId":entry.id}));
     }
     Ok(Answer::ok(
         json!({"Entries":responses,"FailedEntryCount":failures}),
@@ -444,18 +530,20 @@ fn read_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     })
 }
 
-const OPEN_SLOTS: &str = "(?2 - (SELECT count(*) FROM deliveries AS active
-    WHERE active.destination=d.destination AND active.outcome IS NULL AND active.lease=1 AND active.available>?1))";
+const PENDING_DESTINATIONS: &str = "WITH RECURSIVE destinations(arn) AS (
+        SELECT min(destination) FROM deliveries WHERE outcome IS NULL
+        UNION ALL SELECT (SELECT min(destination) FROM deliveries
+            WHERE outcome IS NULL AND destination > arn) FROM destinations WHERE arn IS NOT NULL)";
 
 pub async fn has_work(db: &Database, per_destination: usize) -> Result<bool> {
     db.run(move |db| {
-        let sql = format!(
-            "SELECT EXISTS(SELECT 1 FROM deliveries d
-            WHERE d.outcome IS NULL AND d.available <= ?1 AND {OPEN_SLOTS} > 0)"
-        );
-        Ok(db.query_row(&sql, params![now(), per_destination], |r| r.get(0))?)
-    })
-    .await
+        let sql = format!("{PENDING_DESTINATIONS}
+            SELECT EXISTS(SELECT 1 FROM destinations WHERE
+                EXISTS(SELECT 1 FROM deliveries WHERE destination=arn AND outcome IS NULL AND available<=?1)
+                AND (SELECT count(*) FROM deliveries WHERE destination=arn
+                    AND outcome IS NULL AND lease=1 AND available>?1) < ?2)");
+        Ok(db.prepare_cached(&sql)?.query_row(params![now(),per_destination], |r| r.get(0))?)
+    }).await
 }
 
 fn claim(
@@ -464,24 +552,42 @@ fn claim(
     limit: usize,
     per_destination: usize,
 ) -> Result<Vec<Work>> {
-    // Interleave ready destinations and cap active leases per ARN so a deep retry backlog
-    // for one destination cannot consume the entire pool.
-    let sql = format!(
-        "SELECT {DELIVERY_COLUMNS} FROM (
-        SELECT d.*, row_number() OVER (PARTITION BY destination ORDER BY available,id) AS rank,
-        {OPEN_SLOTS} AS slots FROM deliveries d
-        WHERE outcome IS NULL AND available<=?1 AND {OPEN_SLOTS}>0
-    ) WHERE rank<=slots ORDER BY rank,available,id LIMIT ?3"
-    );
-    let mut stmt = tx.prepare_cached(&sql)?;
-    let candidates = stmt
-        .query_map(params![time, per_destination, limit], read_delivery)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Seek to the first pending row of each ARN, skipping entire backlogs in the index.
+    // A destination's first ready row always precedes its second in the fair ordering.
+    let mut heads = tx.prepare_cached(
+        &format!("{PENDING_DESTINATIONS} SELECT arn, ?2 - (SELECT count(*) FROM deliveries WHERE destination=arn
+            AND outcome IS NULL AND lease=1 AND available>?1) AS slots
+        FROM destinations JOIN deliveries AS head ON head.id=(
+            SELECT id FROM deliveries WHERE destination=arn AND outcome IS NULL AND available<=?1
+            ORDER BY available,id LIMIT 1)
+        WHERE slots>0 ORDER BY head.available, head.id LIMIT ?3"),
+    )?;
+    let mut due = tx.prepare_cached(
+        "SELECT available,id FROM deliveries
+        WHERE destination=?1 AND outcome IS NULL AND available<=?2 ORDER BY available,id LIMIT ?3",
+    )?;
+    let mut candidates = Vec::new();
+    let mut destinations = heads.query(params![time, per_destination, limit])?;
+    while let Some(row) = destinations.next()? {
+        let arn: String = row.get(0)?;
+        let slots: usize = row.get(1)?;
+        let mut rows = due.query(params![arn, time, limit.min(slots)])?;
+        let mut rank = 0;
+        while let Some(row) = rows.next()? {
+            candidates.push((rank, row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+            rank += 1;
+        }
+    }
+    candidates.sort_unstable();
+    let mut load = tx.prepare_cached(&format!(
+        "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id=?1"
+    ))?;
     let mut work = Vec::new();
-    for mut run in candidates {
+    for (_, _, id) in candidates.into_iter().take(limit) {
+        let mut run = load.query_row([id], read_delivery)?;
         if run.lease {
             let reason = "Previous attempt lost its lease; destination acceptance is unknown";
-            tx.execute("UPDATE attempts SET finished=?1,outcome='unknown',error=?2 WHERE id=?3 AND number=?4",
+            tx.prepare_cached("UPDATE attempts SET finished=?1,outcome='unknown',error=?2 WHERE id=?3 AND number=?4")?.execute(
                 params![time,reason,run.id,run.attempts])?;
             run.error = Some(reason.into());
         }
@@ -503,18 +609,14 @@ fn claim(
         }
         let attempt = run.attempts + 1;
         let phase_attempt = run.phase_attempts + 1;
-        tx.execute(
-            "INSERT INTO attempts VALUES(?1,?2,?3,?4,NULL,'in_flight',NULL)",
-            params![run.id, attempt, run.phase, time],
-        )?;
-        tx.execute("UPDATE deliveries SET available=?1,attempts=?2,phase_attempts=?3,lease=1,error=?4 WHERE id=?5",
+        tx.prepare_cached("INSERT INTO attempts VALUES(?1,?2,?3,?4,NULL,'in_flight',NULL)")?
+            .execute(params![run.id, attempt, run.phase, time])?;
+        tx.prepare_cached("UPDATE deliveries SET available=?1,attempts=?2,phase_attempts=?3,lease=1,error=?4 WHERE id=?5")?.execute(
             params![time+SEND_LEASE_MS,attempt,phase_attempt,run.error,run.id])?;
         let deadline = run.deadline().min(time + SEND_LEASE_MS - 1000);
-        let body: String = tx.query_row(
-            "SELECT event FROM events WHERE id=?1",
-            [&run.event_id],
-            |r| r.get(0),
-        )?;
+        let body: String = tx
+            .prepare_cached("SELECT event FROM events WHERE id=?1")?
+            .query_row([&run.event_id], |r| r.get(0))?;
         work.push(Work {
             id: run.id,
             event_id: run.event_id,
@@ -533,11 +635,26 @@ fn claim(
 }
 
 fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
-    let run = tx.query_row(&format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id=?1 AND outcome IS NULL AND lease=1 AND attempts=?2"),
+    if let DeliveryResult::Accepted { message_id } = &report.result {
+        let updated = tx
+            .prepare_cached(
+                "UPDATE deliveries SET lease=0,
+            outcome=CASE phase WHEN 0 THEN 'delivered' ELSE 'dead_lettered' END,
+            finished=max(?1,accepted), error=CASE phase WHEN 0 THEN error ELSE target_error END,
+            message_id=?2 WHERE id=?3 AND outcome IS NULL AND lease=1 AND attempts=?4",
+            )?
+            .execute(params![report.time, message_id, report.id, report.attempt])?;
+        if updated != 0 {
+            tx.prepare_cached("UPDATE attempts SET finished=max(?1,started),outcome='accepted',error=NULL WHERE id=?2 AND number=?3")?
+                .execute(params![report.time,report.id,report.attempt])?;
+        }
+        return Ok(());
+    }
+    let run = tx.prepare_cached(&format!("SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE id=?1 AND outcome IS NULL AND lease=1 AND attempts=?2"))?.query_row(
         params![report.id,report.attempt], read_delivery).optional()?;
     let Some(run) = run else { return Ok(()) };
     let (outcome, error) = match &report.result {
-        DeliveryResult::Accepted { .. } => ("accepted", None),
+        DeliveryResult::Accepted { .. } => unreachable!(),
         DeliveryResult::Retry { error, uncertain } => (
             if *uncertain { "unknown" } else { "retryable" },
             Some(error.as_str()),
@@ -545,37 +662,19 @@ fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
         DeliveryResult::Reject { error } => ("rejected", Some(error.as_str())),
         DeliveryResult::Expired => ("expired", Some("Delivery deadline elapsed before send")),
     };
-    tx.execute(
-        "UPDATE attempts SET finished=max(?1,started),outcome=?2,error=?3 WHERE id=?4 AND number=?5",
+    tx.prepare_cached("UPDATE attempts SET finished=max(?1,started),outcome=?2,error=?3 WHERE id=?4 AND number=?5")?.execute(
         params![report.time, outcome, error, run.id, report.attempt],
     )?;
     match &report.result {
-        DeliveryResult::Accepted { message_id } => finish(
-            tx,
-            &run,
-            report.time,
-            if run.phase == 0 {
-                "delivered"
-            } else {
-                "dead_lettered"
-            },
-            if run.phase == 0 {
-                run.error.as_deref()
-            } else {
-                run.target_error.as_deref()
-            },
-            Some(message_id),
-        ),
+        DeliveryResult::Accepted { .. } => unreachable!(),
         DeliveryResult::Retry { error, .. }
             if run.phase_attempts < run.max_attempts() && report.time < run.deadline() =>
         {
             let delay = (1000_i64 << run.phase_attempts.saturating_sub(1).min(8)).min(60_000);
             let jitter = i64::from_str_radix(&run.id[..4], 16).unwrap_or(0) % (delay / 4 + 1);
             let available = (report.time + delay + jitter).min(run.deadline());
-            tx.execute(
-                "UPDATE deliveries SET available=?1,lease=0,error=?2 WHERE id=?3",
-                params![available, error, run.id],
-            )?;
+            tx.prepare_cached("UPDATE deliveries SET available=?1,lease=0,error=?2 WHERE id=?3")?
+                .execute(params![available, error, run.id])?;
             Ok(())
         }
         DeliveryResult::Retry { error, .. } => exhausted(
@@ -610,7 +709,7 @@ fn exhausted(
     if run.phase == 0
         && let Some(dlq) = &run.target.dead_letter_config
     {
-        tx.execute("UPDATE deliveries SET phase=1,available=?1,phase_attempts=0,lease=0,dlq_deadline=?2,error=?3,target_error=?3,retry_condition=?4,destination=?6 WHERE id=?5",
+        tx.prepare_cached("UPDATE deliveries SET phase=1,available=?1,phase_attempts=0,lease=0,dlq_deadline=?2,error=?3,target_error=?3,retry_condition=?4,destination=?6 WHERE id=?5")?.execute(
             params![time,time + 86_400_000,error,condition,run.id,dlq.arn])?;
         return Ok(());
     }
@@ -632,8 +731,7 @@ fn finish(
     error: Option<&str>,
     message_id: Option<&str>,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE deliveries SET lease=0,outcome=?1,finished=max(?2,accepted),error=?3,message_id=?4 WHERE id=?5",
+    tx.prepare_cached("UPDATE deliveries SET lease=0,outcome=?1,finished=max(?2,accepted),error=?3,message_id=?4 WHERE id=?5")?.execute(
         params![outcome, time, error, message_id, run.id],
     )?;
     Ok(())
@@ -808,6 +906,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, ("expired".into(), 0));
+    }
+
+    #[test]
+    fn indexed_claim_matches_fair_order_with_ties_and_occupied_slots() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..80 {
+            pending(&tx, &format!("dest-{}", n % 7), 100 + n % 3);
+        }
+        claim(&tx, 101, 3, 1).unwrap();
+        for limit in [1, 4, 12, 32] {
+            let mut reference = tx.prepare("SELECT id FROM (
+                SELECT id, available, row_number() OVER (PARTITION BY destination ORDER BY available,id) AS rank,
+                3 - (SELECT count(*) FROM deliveries AS active WHERE active.destination=d.destination
+                    AND active.outcome IS NULL AND active.lease=1 AND active.available>102) AS slots
+                FROM deliveries d WHERE outcome IS NULL AND available<=102)
+                WHERE rank<=slots ORDER BY rank,available,id LIMIT ?1").unwrap();
+            let expected = reference
+                .query_map([limit], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let actual = claim(&tx, 102, limit, 3)
+                .unwrap()
+                .into_iter()
+                .map(|job| job.id)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn stale_or_repeated_success_cannot_acknowledge_another_attempt() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tx = db.transaction().unwrap();
+        let id = pending(&tx, "healthy", 10);
+        let first = claim(&tx, 10, 1, 1).unwrap().pop().unwrap();
+        let second = claim(&tx, 10 + SEND_LEASE_MS, 1, 1).unwrap().pop().unwrap();
+        for (attempt, message_id) in [
+            (first.attempt, "stale"),
+            (second.attempt, "accepted"),
+            (second.attempt, "repeat"),
+        ] {
+            complete(
+                &tx,
+                CompletionReport {
+                    id: id.clone(),
+                    attempt,
+                    time: 11 + SEND_LEASE_MS,
+                    result: DeliveryResult::Accepted {
+                        message_id: message_id.into(),
+                    },
+                },
+            )
+            .unwrap();
+        }
+        let row: (String, String, String) = tx.query_row("SELECT d.message_id, a.outcome, b.outcome FROM deliveries d
+            JOIN attempts a ON a.id=d.id AND a.number=1 JOIN attempts b ON b.id=d.id AND b.number=2 WHERE d.id=?1",
+            [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(
+            row,
+            ("accepted".into(), "unknown".into(), "accepted".into())
+        );
     }
 
     #[test]
