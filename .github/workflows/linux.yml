@@ -1,0 +1,56 @@
+name: Linux
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and check
+        run: |
+          rustup update stable
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo build --release --locked
+      - name: Build pinned Weeny Queue
+        env:
+          QUEUE_REVISION: 7879355afca64099bdaabd2da70c89da3b556a81
+        run: |
+          git init "$RUNNER_TEMP/queue"
+          git -C "$RUNNER_TEMP/queue" fetch --depth=1 https://github.com/weeny-cloud/queue.git "$QUEUE_REVISION"
+          git -C "$RUNNER_TEMP/queue" checkout --detach FETCH_HEAD
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/queue/Cargo.toml"
+      - name: AWS SDK and local recovery
+        run: |
+          python3 -m venv "$RUNNER_TEMP/eventbridge-venv"
+          "$RUNNER_TEMP/eventbridge-venv/bin/pip" install 'boto3==1.40.72'
+          cli_args=()
+          if command -v aws; then cli_args=(--aws-cli "$(command -v aws)"); fi
+          "$RUNNER_TEMP/eventbridge-venv/bin/python" tests/recovery.py             --binary target/release/weeny-eventbridge             --queue-binary "$RUNNER_TEMP/queue/target/release/weeny-queue" "${cli_args[@]}"
+          "$RUNNER_TEMP/eventbridge-venv/bin/python" tests/recipe.py \
+            --binary target/release/weeny-eventbridge \
+            --queue-binary "$RUNNER_TEMP/queue/target/release/weeny-queue"
+      - name: Package Linux binary
+        run: |
+          python3 packaging/archive.py --binary target/release/weeny-eventbridge             --target "${{ matrix.target }}" --output "dist/weeny-eventbridge-linux-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weeny-eventbridge-linux-${{ matrix.arch }}
+          path: dist/

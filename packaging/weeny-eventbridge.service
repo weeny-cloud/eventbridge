@@ -1,0 +1,23 @@
+[Unit]
+Description=Weeny EventBridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=weeny-eventbridge
+Group=weeny-eventbridge
+StateDirectory=weeny-eventbridge
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/weeny-eventbridge/cluster.env
+ExecStart=/usr/local/bin/weeny-eventbridge serve --config /etc/weeny-eventbridge/config.json --data-dir /var/lib/weeny-eventbridge --listen 127.0.0.1:8700
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
