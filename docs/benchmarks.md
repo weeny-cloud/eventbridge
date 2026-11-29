@@ -46,6 +46,18 @@ For the production-broker comparison, run [NATS JetStream](https://github.com/na
   --fixture /tmp/nats-trial --output raw/nats.json
 ```
 
-Add `--fault` to both runs to start with HTTPS offline, kill the active Raft or stream leader after publish acknowledgement, and reopen HTTPS after a replacement leader is observed and at least two seconds have elapsed. The producer groups individual JetStream publish acknowledgements into batches of the same size as the signed EventBridge calls. Report p99 publish acknowledgement separately from caller-to-SQS long-poll observation and caller-to-HTTPS arrival. The observations include transport and receiver overhead. Resource figures include the broker processes, Queue and the JetStream filtering and delivery adapter. The common driver and reporting receiver are outside those totals. Per-event timestamps, acknowledged IDs, destination observations, missing IDs and duplicates are in the raw files. The host, replica placement and storage limits follow the chosen fixture.
+Add `--fault` to both runs to start with HTTPS offline, kill the active Raft or stream leader after publish acknowledgement, and reopen HTTPS after a replacement leader is observed and at least two seconds have elapsed. The producer groups individual JetStream publish acknowledgements into batches of the same size as the signed EventBridge calls. Report p99 publish acknowledgement separately from the first caller-to-SQS long-poll observation and the first caller-to-HTTPS arrival. The observations include transport and receiver overhead. Resource figures include the broker processes, Queue and the JetStream filtering and delivery adapter. The common driver and reporting receiver are outside those totals. Per-event timestamps, acknowledged IDs, destination observations, missing IDs and duplicates are in the raw files. The host, replica placement and storage limits follow the chosen fixture.
 
 [Floci](https://floci.io/floci/services/eventbridge/) and [Overcast](https://overcast.sh/docs/services/eventbridge/) provide AWS-shaped development environments. Compare their EventBridge and bundled SQS using the same SDK contract. [Knative Eventing with Kafka](https://knative.dev/docs/eventing/brokers/broker-types/kafka-broker/) is an alternative for filtered HTTP on a Kubernetes platform. Its additional control plane was outside this initial comparison.
+
+
+For the emulator fixtures, pass the extracted Linux executable of each pinned image:
+
+```sh
+.venv/bin/python bench/compare_sdk.py floci --binary /path/to/floci \
+  --fixture /tmp/floci-contract --output raw/floci.json
+.venv/bin/python bench/compare_sdk.py overcast --binary /path/to/overcast \
+  --fixture /tmp/overcast-contract --output raw/overcast.json
+```
+
+[Measured ARM64 LinuxKit results, exact versions and raw data](../bench/results/README.md)

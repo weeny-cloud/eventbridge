@@ -134,7 +134,7 @@ fn has_rule(db: &Connection, bus: &str, name: &str) -> Result<bool> {
 }
 
 fn empty() -> Answer {
-    Answer::ok(json!({}))
+    Answer::ok(Value::Null)
 }
 
 pub fn write(tx: &Transaction<'_>, mutation: Mutation) -> Result<Answer> {

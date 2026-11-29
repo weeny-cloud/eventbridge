@@ -46,9 +46,9 @@ def completed(node, event_ids, each=2):
     return items
 
 
-def receipts_for(queue, queue_url, events):
-    sends = {}
-    observed = set()
+def receipts_for(queue, queue_url, events, sends=None):
+    sends = {} if sends is None else sends
+    observed = set(sends)
     end = monotonic() + 25
     while monotonic() < end:
         result = queue.receive_message(QueueUrl=queue_url, WaitTimeSeconds=1,
@@ -68,7 +68,7 @@ def receipts_for(queue, queue_url, events):
                 observed.add(event_id)
             queue.delete_message(QueueUrl=queue_url, ReceiptHandle=message["ReceiptHandle"])
     assert observed == events, (events - observed, observed - events)
-    return {item["id"]: item["message_ids"] for item in sends.values()}
+    return sends
 
 
 def verify_sigv4(node, aws_cli=None):
@@ -166,14 +166,16 @@ def run(args, folder):
         assert not receiver.arrivals
         receiver.start()
         outcomes = eventual(lambda: completed(successor, event_ids), 45)
+        sends = receipts_for(queue.client, standard[0], event_ids, sends)
         reporting = {delivery_id for _, event_id, delivery_id, _ in receiver.arrivals if event_id in event_ids}
         https_counts = Counter(event_id for _, event_id, _, _ in receiver.arrivals)
         assert https_counts.keys() == event_ids
-        assert all(v["destination_message_id"] in sends[v["delivery_id"]]
+        assert all(v["delivery_id"] == sends[v["event_id"]]["id"]
+                   and v["destination_message_id"] in sends[v["event_id"]]["message_ids"]
                    for v in outcomes if v["target_id"] == "receipt")
         assert {v["delivery_id"] for v in outcomes if v["target_id"] == "reporting"} == reporting
         assert {v["outcome"] for v in outcomes} == {"delivered"}
-        sqs_duplicates = sum(len(messages) - 1 for messages in sends.values())
+        sqs_duplicates = sum(len(item["message_ids"]) - 1 for item in sends.values())
         https_duplicates = sum(https_counts.values()) - len(https_counts)
         print(f"PASS outage + leader SIGKILL: {len(event_ids)} acknowledged, {len(sends)} receipts, "
               f"{len(reporting)} HTTPS, {len(outcomes)} ledger outcomes; "

@@ -755,3 +755,95 @@ pub async fn metrics(db: &Database) -> Result<String> {
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(tx: &Transaction<'_>, arn: &str, time: i64) -> String {
+        let event_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO events VALUES (?1,'default',?2,'{}')",
+            params![event_id, time],
+        )
+        .unwrap();
+        let mut target = json!({
+            "Id":"invoice","Arn":arn,
+            "RetryPolicy":{"MaximumRetryAttempts":1,"MaximumEventAgeInSeconds":60},
+        });
+        if arn == "failing" {
+            target["DeadLetterConfig"] = json!({"Arn":"dead-letter"});
+        }
+        let id = auth::digest(event_id.as_bytes());
+        tx.execute(
+            "INSERT INTO deliveries(id,event_id,rule_arn,accepted,target,destination,available)
+            VALUES (?1,?2,'rule',?3,?4,?5,?3)",
+            params![id, event_id, time, target.to_string(), arn],
+        )
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn elapsed_age_and_a_saturated_destination_do_not_block_other_work() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tx = db.transaction().unwrap();
+        let failing = pending(&tx, "failing", 100);
+        pending(&tx, "failing", 101);
+        let healthy = pending(&tx, "healthy", 102);
+        assert_eq!(claim(&tx, 101, 8, 1).unwrap()[0].id, failing);
+        let claimed = claim(&tx, 102, 8, 1).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, healthy);
+
+        let expired = pending(&tx, "other", 103);
+        let work = claim(&tx, 60_103, 8, 1).unwrap();
+        assert!(work.iter().all(|item| item.id != expired));
+        let row = tx
+            .query_row(
+                "SELECT outcome,attempts FROM deliveries WHERE id=?1",
+                [&expired],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("expired".into(), 0));
+    }
+
+    #[test]
+    fn exhausted_retry_moves_to_dlq_with_the_original_delivery_id() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tx = db.transaction().unwrap();
+        let id = pending(&tx, "failing", 100);
+        for time in [100, 2_000] {
+            let work = claim(&tx, time, 8, 1).unwrap().pop().unwrap();
+            assert!(!work.dead_letter);
+            assert_eq!(work.id, id);
+            complete(
+                &tx,
+                CompletionReport {
+                    id: work.id,
+                    attempt: work.attempt,
+                    time: time + 10,
+                    result: DeliveryResult::Retry {
+                        error: "offline".into(),
+                        uncertain: false,
+                    },
+                },
+            )
+            .unwrap();
+            if time == 100 {
+                assert!(claim(&tx, 500, 8, 1).unwrap().is_empty());
+            }
+        }
+        let work = claim(&tx, 2_011, 8, 1).unwrap().pop().unwrap();
+        assert!(work.dead_letter);
+        assert_eq!(work.id, id);
+        assert_eq!(work.attempt, 3);
+        assert_eq!(
+            work.retry_condition.as_deref(),
+            Some("MaximumRetryAttempts")
+        );
+    }
+}

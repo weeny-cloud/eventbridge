@@ -102,6 +102,7 @@ def run(events, sqs, standard, fifo=None, *, weeny=False, propagation=0):
         assert events.list_rule_names_by_target(TargetArn=standard_arn, EventBusName=bus)["RuleNames"] == [name]
         print("PASS target setup, listing and pagination", flush=True)
         if weeny:
+            assert error_code(lambda: events.put_events(Entries=[{"Source": source}])) == "ValidationException"
             bad = events.put_targets(Rule=name, EventBusName=bus, Targets=[
                 {"Id": "unsupported", "Arn": "arn:aws:lambda:us-east-1:000000000000:function:test"},
                 {"Id": "bad-options", "Arn": standard_arn, "Input": "{}", "InputPath": "$.detail"}

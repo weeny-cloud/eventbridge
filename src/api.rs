@@ -66,7 +66,11 @@ impl IntoResponse for Answer {
         let mut response = (
             StatusCode::from_u16(self.status).expect("internal status code"),
             [(header::CONTENT_TYPE, "application/x-amz-json-1.1")],
-            self.body.to_string(),
+            if self.body.is_null() {
+                String::new()
+            } else {
+                self.body.to_string()
+            },
         )
             .into_response();
         let headers = response.headers_mut();
@@ -435,6 +439,14 @@ fn parse_operation(
             valid(
                 (1..=10).contains(&input.entries.len()),
                 "Entries must contain 1 to 10 events",
+            )?;
+            valid(
+                input.entries.iter().any(|entry| {
+                    ["Source", "DetailType", "Detail"]
+                        .iter()
+                        .all(|key| entry.get(*key).is_some_and(Value::is_string))
+                }),
+                "At least one entry must include Source, DetailType and Detail",
             )?;
             let time = now();
             let entries = input

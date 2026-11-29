@@ -6,7 +6,7 @@ An existing AWS SDK publishes an invoice-paid event. One rule matches it, and We
 
 Use a Linux Weeny server with persistent storage, an SQS Standard queue named `invoice-receipts`, and a reporting endpoint you control that accepts an HTTPS JSON POST. You can run [Weeny Queue](https://github.com/weeny-cloud/queue#try-it) on the same server. Set its public URL to the address used by EventBridge, such as `http://127.0.0.1:9324`. Create the queue with your existing SQS client. For AWS SQS, use the actual queue URL and credentials scoped to that queue.
 
-Open the server with `npx weeny-cloud ssh`. Copy the architecture-matched EventBridge archive and its checksum onto the server. From the directory containing both files, run the following commands. Replace the filename for ARM64.
+Open the server with `npx weeny-cloud ssh`. The server needs Python 3 with venv, OpenSSL, and curl with SigV4 support. Copy the architecture-matched EventBridge archive and its checksum onto the server. From the directory containing both files, run the following commands. Replace the filename for ARM64.
 
 ```sh
 archive=weeny-eventbridge-linux-amd64.tar.gz

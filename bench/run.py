@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import socket
 import sys
 import threading
 from time import monotonic, time_ns
@@ -196,8 +197,18 @@ class JetStream:
         self.path = path
 
     async def start(self):
+        def listening(port):
+            with socket.create_connection(("127.0.0.1", port), timeout=.2):
+                return True
+
+        async def connection_error(error):
+            with (self.path / "nats-client.log").open("a") as log:
+                print(error, file=log)
+
+        for node in self.members:
+            await asyncio.to_thread(eventual, lambda: listening(node.port), 10)
         self.nc = await nats.connect(self.servers, connect_timeout=1, reconnect_time_wait=.2,
-                                     max_reconnect_attempts=-1)
+                                     max_reconnect_attempts=-1, error_cb=connection_error)
         self.js = self.nc.jetstream(timeout=2)
         for trial in range(30):
             try:
@@ -220,7 +231,8 @@ class JetStream:
             await self.js.publish(SUBJECT, json.dumps(event, separators=(",", ":"), sort_keys=True).encode(),
                                   timeout=5)
             return event_id, None
-        return await asyncio.gather(*(one(detail) for detail in batch))
+        results = await asyncio.gather(*(one(detail) for detail in batch), return_exceptions=True)
+        return [(None, str(result)) if isinstance(result, Exception) else result for result in results]
 
     async def fail(self):
         before = (await self.js.stream_info(STREAM)).cluster.leader
@@ -246,20 +258,25 @@ def p99(values):
     return round(sorted(values)[math.ceil(len(values) * .99) - 1], 3) if values else None
 
 
-def summarize(log, receipts, reporting, started, finished, measurements, fault):
+def summarize(log, receipts, reporting, started, finished, measurements, fault, settled):
     accepted = {event["id"]: event for event in log if event.get("id")}
     wanted = {ident for ident, event in accepted.items() if event["paid"]}
 
     def observed(arrivals):
-        counts = Counter(event_id for _, event_id, _, _ in arrivals)
-        return {"p99_publish_to_observed_ms": p99([(when - accepted[event_id]["called_ns"]) / 1e6
-                                                   for _, event_id, _, when in arrivals if event_id in wanted]),
+        counts = Counter()
+        first = {}
+        for _, event_id, _, when in arrivals:
+            counts[event_id] += 1
+            first[event_id] = min(first.get(event_id, when), when)
+        return {"p99_publish_to_observed_ms": p99([(first[event_id] - accepted[event_id]["called_ns"]) / 1e6
+                                                   for event_id in wanted & first.keys()]),
                 "observed": len(wanted & counts.keys()), "missing": sorted(wanted - counts.keys()),
                 "duplicates": sum(max(0, counts[event_id] - 1) for event_id in wanted),
                 "unexpected": sorted(counts.keys() - wanted)}
-    final_times = [event["ack_ns"] for event in accepted.values()]
+    final_times = [event["ack_ns"] for event in log]
     final_times.extend(when for _, ident, _, when in [*receipts, *reporting] if ident in wanted)
-    duration = (max(final_times, default=finished) - started) / 1e9
+    last = max(final_times, default=finished) if settled else finished
+    duration = (last - started) / 1e9
     measured = (finished - started) / 1e9
     queue, https = observed(receipts), observed(reporting)
     return {
@@ -347,7 +364,7 @@ async def trial(args, fixture):
         if isinstance(broker, JetStream):
             await broker.nc.close()
 
-    report = summarize(responses, receipts.arrivals, receiver.arrivals, begin, finish, metrics, facts)
+    report = summarize(responses, receipts.arrivals, receiver.arrivals, begin, finish, metrics, facts, settled)
     payload = {"backend": args.backend, "events": args.events, "offered_per_s": args.rate, "batch": args.batch,
                "padding_bytes": args.padding, "settled": settled, "host": platform.uname()._asdict(),
                "summary": report, "publishes": responses,
