@@ -36,9 +36,16 @@ def smoke(eventbridge, queue_binary, folder):
                "RECEIPT_QUEUE_URL": queue_url, "REPORTING_URL": receiver.url, "REPORTING_TOKEN": "isolated-receiver",
                "EVENTS_OUTBOUND_CA_FILE": str(receiver.ca)}
         start = ["sh", "-c", 'cd "$1" && exec sh start.sh', "sh", str(app)]
-        service.launch(start, folder / "invoice-events.log", env)
+        log = folder / "invoice-events.log"
+        service.launch(start, log, env)
         endpoint = "http://127.0.0.1:8700"
-        eventual(lambda: (service.process.poll() is None and http(f"{endpoint}/readyz")), 15)
+
+        def ready():
+            if service.process.poll() is not None:
+                raise RuntimeError(log.read_text())
+            return http(f"{endpoint}/readyz")
+
+        eventual(ready, 15)
         for args in (["install-rule"], ["publish", "--invoice-id", "invoice-100"]):
             result = subprocess.check_output([sys.executable, "workflow.py", *args], cwd=app, env=env, timeout=15)
         event_id = json.loads(result)["event_id"]

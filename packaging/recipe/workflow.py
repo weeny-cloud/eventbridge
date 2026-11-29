@@ -51,7 +51,7 @@ def write_config(where):
     if ca_file := os.environ.get("EVENTS_OUTBOUND_CA_FILE"):
         settings["outbound_ca_file"] = ca_file
     staged = where.with_name(where.name + ".tmp")
-    with staged.open("w", opener=private_file) as output:
+    with open(staged, "w", opener=private_file) as output:
         json.dump(settings, output)
     staged.replace(where)
 
