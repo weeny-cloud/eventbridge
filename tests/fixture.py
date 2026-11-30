@@ -153,11 +153,14 @@ class Receiver:
         ca_key = path / "receiver-ca.key"
         request = path / "receiver.csr"
         extensions = path / "receiver-extensions.cnf"
-        extensions.write_text(f"basicConstraints=CA:FALSE\nsubjectAltName=IP:{address}\nextendedKeyUsage=serverAuth\n")
+        extensions.write_text(
+            f"basicConstraints=CA:FALSE\nsubjectAltName=IP:{address}\nextendedKeyUsage=serverAuth\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\nauthorityKeyIdentifier=keyid:always\n"
+        )
         commands = [
             ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
              "-subj", "/CN=Disposable EventBridge Test CA", "-addext", "basicConstraints=critical,CA:TRUE",
-             "-keyout", ca_key, "-out", self.ca],
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", ca_key, "-out", self.ca],
             ["req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={address}", "-keyout", self.key,
              "-out", request],
             ["x509", "-req", "-in", request, "-days", "2", "-CA", self.ca, "-CAkey", ca_key,

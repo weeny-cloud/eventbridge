@@ -43,6 +43,8 @@ fi
     findmnt --target "$state" --output FSTYPE,SOURCE
     df -h "$state"
     git rev-parse HEAD
+    "$driver" -VV
+    "$driver" -m pip freeze
     sha256sum "${binaries[@]}"
 } > "$state/results/environment.txt"
 
