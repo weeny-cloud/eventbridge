@@ -59,7 +59,7 @@ def run(events, sqs, standard, fifo=None, *, weeny=False, propagation=0):
     tags = [{"Key": "Project", "Value": "before"}]
     pattern = json.dumps({
         "source": [source],
-        "detail-type": ["Invoice paid"],
+        "detail-type": [{"prefix": {"equals-ignore-case": "INVOICE "}}],
         "detail": {"invoice": {"status": ["paid"], "amount": [{"numeric": [">=", 10]}]}},
     })
     bus_created = False
@@ -113,7 +113,7 @@ def run(events, sqs, standard, fifo=None, *, weeny=False, propagation=0):
 
         wait = lambda: sleep(propagation)
         wait()
-        good = {"invoice": {"id": suffix, "status": "paid", "amount": 42}}
+        good = {"invoice": {"id": suffix, "status": "paid", "amount": 42}, "ids": [suffix]}
         nonmatch = {"invoice": {"id": suffix, "status": "paid", "amount": 3}}
         reply = events.put_events(Entries=[
             {"Source": source, "DetailType": "Invoice paid", "Detail": json.dumps(good), "EventBusName": bus_arn},
@@ -130,6 +130,16 @@ def run(events, sqs, standard, fifo=None, *, weeny=False, propagation=0):
         for key in ("version", "account", "time", "region", "resources"):
             assert key in envelope, envelope
         assert events.test_event_pattern(EventPattern=pattern, Event=json.dumps(envelope))["Result"]
+        sample = dict(envelope, detail={"ip": "192.0.2.15", "name": "invoice-42.json"})
+        for field, term, expected in [
+            ("ip", {"cidr": "192.0.2.0/24"}, True),
+            ("ip", {"cidr": "2001:db8::/32"}, False),
+            ("name", {"wildcard": "invoice-*.json"}, True),
+            ("name", {"anything-but": {"suffix": [".json", ".txt"]}}, False),
+        ]:
+            result = events.test_event_pattern(Event=json.dumps(sample), EventPattern=json.dumps(
+                {"detail": {field: [term]}}))
+            assert result["Result"] == expected, (term, result)
         if weeny:
             attrs = msg["MessageAttributes"]
             assert attrs["WeenyEventId"]["StringValue"] == event_id
@@ -145,11 +155,11 @@ def run(events, sqs, standard, fifo=None, *, weeny=False, propagation=0):
         assert publish(events, source, [good], bus)["FailedEntryCount"] == 0
         absent(sqs, standard_url)
         events.enable_rule(Name=name, EventBusName=bus)
-        targets[0]["InputPath"] = "$.detail.invoice"
+        targets[0]["InputPath"] = "$.detail.ids[0]"
         assert events.put_targets(Rule=name, EventBusName=bus, Targets=targets[:1])["FailedEntryCount"] == 0
         wait()
         assert publish(events, source, [good], bus)["FailedEntryCount"] == 0
-        assert json.loads(collect(sqs, standard_url, 1)[0]["Body"]) == good["invoice"]
+        assert json.loads(collect(sqs, standard_url, 1)[0]["Body"]) == suffix
         if fifo:
             collect(sqs, fifo[0], 1)
             if weeny:

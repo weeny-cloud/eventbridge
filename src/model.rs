@@ -315,7 +315,7 @@ impl Target {
         if let Some(path) = &self.input_path {
             ensure!(
                 path.len() <= 256 && path_valid(path),
-                "InputPath supports $ and dot-separated object keys"
+                "InputPath supports $, dot-separated keys and numeric array indices"
             );
         }
         if let Some(dlq) = &self.dead_letter_config {
@@ -372,25 +372,48 @@ fn group_valid(group: &str) -> bool {
     !group.is_empty() && group.len() <= 100 && group.bytes().all(|b| b.is_ascii_graphic())
 }
 
+enum PathPart<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn path_parts(path: &str) -> Option<Vec<PathPart<'_>>> {
+    let mut rest = path.strip_prefix('$')?;
+    let mut parts = Vec::new();
+    while !rest.is_empty() {
+        if let Some(field) = rest.strip_prefix('.') {
+            let len = field
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
+                .count();
+            if len == 0 {
+                return None;
+            }
+            parts.push(PathPart::Key(&field[..len]));
+            rest = &field[len..];
+        } else {
+            let (index, tail) = rest.strip_prefix('[')?.split_once(']')?;
+            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(PathPart::Index(index.parse().ok()?));
+            rest = tail;
+        }
+    }
+    Some(parts)
+}
+
 fn path_valid(path: &str) -> bool {
-    path == "$"
-        || path.strip_prefix("$.").is_some_and(|fields| {
-            fields.split('.').all(|key| {
-                !key.is_empty()
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
-            })
-        })
+    path_parts(path).is_some()
 }
 
 fn select<'a>(event: &'a Value, path: &str) -> Option<&'a Value> {
-    match path.strip_prefix("$.") {
-        Some(fields) => fields
-            .split('.')
-            .try_fold(event, |value, key| value.as_object()?.get(key)),
-        None => Some(event),
-    }
+    path_parts(path)?
+        .into_iter()
+        .try_fold(event, |value, part| match part {
+            PathPart::Key(key) => value.as_object()?.get(key),
+            PathPart::Index(index) => value.as_array()?.get(index),
+        })
 }
 
 pub fn now() -> i64 {
@@ -405,4 +428,21 @@ pub fn event_time(millis: i64) -> Option<String> {
         SecondsFormat::Millis
     };
     Some(time.to_rfc3339_opts(precision, true))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    #[test]
+    fn indexes_select_array_elements_without_turning_object_keys_into_indexes() {
+        let event = serde_json::json!({"detail":{"matrix":[[{"0":"value"}]]}});
+        assert_eq!(
+            select(&event, "$.detail.matrix[0][0].0"),
+            Some(&Value::from("value"))
+        );
+        assert!(select(&event, "$.detail.matrix[2]").is_none());
+        for invalid in ["$.a[]", "$.a[-1]", "$.a[0]b", "$.a[*]", "$..name"] {
+            assert!(!path_valid(invalid));
+        }
+    }
 }
