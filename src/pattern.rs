@@ -30,10 +30,15 @@ fn validate_object(object: &Object, depth: usize, nodes: &mut usize) -> Result<(
                     nodes,
                 )?;
             }
-        } else if key.starts_with('$') || key.contains('.') || key.is_empty() {
+        } else if key
+            .split('.')
+            .any(|part| part.starts_with('$') || part.is_empty())
+        {
             return Err("Unsupported pattern field name");
+        } else if depth + key.bytes().filter(|b| *b == b'.').count() > 32 {
+            return Err("EventPattern has too many path segments");
         } else if let Some(nested) = value.as_object() {
-            validate_object(nested, depth + 1, nodes)?;
+            validate_object(nested, depth + key.split('.').count(), nodes)?;
         } else {
             let alternatives = value
                 .as_array()
@@ -200,29 +205,110 @@ fn matches_object(pattern: &Object, event: &Value) -> bool {
 }
 
 fn matches_fields(pattern: &Object, event: &Object) -> bool {
-    pattern.iter().all(|(key, expected)| {
-        if key == "$or" {
-            return expected
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|branch| branch.as_object().is_some_and(|p| matches_fields(p, event)));
+    match_object_clauses(
+        pattern.iter().map(|(key, value)| (key.as_str(), value)),
+        event,
+    )
+}
+
+fn match_object_clauses<'a>(
+    clauses: impl Iterator<Item = (&'a str, &'a Value)> + Clone,
+    event: &Object,
+) -> bool {
+    if !event.keys().any(|key| key.contains('.')) {
+        return match_clauses(clauses, event);
+    }
+    let mut expanded = event.clone();
+    for (key, value) in event.iter().filter(|(key, _)| key.contains('.')) {
+        if key.split('.').count() <= 33 {
+            insert_dotted(&mut expanded, key, value);
         }
-        let actual = event.get(key);
-        if let Some(nested) = expected.as_object() {
-            return actual.is_some_and(|value| matches_object(nested, value));
+    }
+    match_clauses(clauses, &expanded)
+}
+
+fn insert_dotted(event: &mut Object, key: &str, value: &Value) {
+    let Some((head, tail)) = key.split_once('.') else {
+        event.entry(key).or_insert_with(|| value.clone());
+        return;
+    };
+    if let Some(child) = event
+        .entry(head)
+        .or_insert_with(|| Value::Object(Object::new()))
+        .as_object_mut()
+    {
+        insert_dotted(child, tail, value);
+    }
+}
+
+fn match_clauses<'a>(
+    clauses: impl Iterator<Item = (&'a str, &'a Value)> + Clone,
+    event: &Object,
+) -> bool {
+    if clauses.clone().any(|(key, _)| key.contains('.')) {
+        let mut fields = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for (key, expected) in clauses {
+            if key == "$or" {
+                if !match_clause(key, expected, event) {
+                    return false;
+                }
+            } else if let Some((head, tail)) = key.split_once('.') {
+                fields.entry(head).or_default().push((tail, expected));
+            } else if let Some(object) = expected.as_object() {
+                fields
+                    .entry(key)
+                    .or_default()
+                    .extend(object.iter().map(|(key, value)| (key.as_str(), value)));
+            } else if !match_clause(key, expected, event) {
+                return false;
+            }
         }
-        expected
+        return fields.into_iter().all(|(key, clauses)| {
+            event.get(key).map_or_else(
+                || match_clauses(clauses.iter().copied(), &Object::new()),
+                |value| match_child(&clauses, value),
+            )
+        });
+    }
+    let mut clauses = clauses;
+    clauses.all(|(key, expected)| match_clause(key, expected, event))
+}
+
+fn match_child(clauses: &[(&str, &Value)], actual: &Value) -> bool {
+    match actual {
+        Value::Array(items) => items.iter().any(|item| match_child(clauses, item)),
+        Value::Object(object) => match_object_clauses(clauses.iter().copied(), object),
+        _ => false,
+    }
+}
+
+fn match_clause(key: &str, expected: &Value, event: &Object) -> bool {
+    if key == "$or" {
+        return expected
             .as_array()
             .into_iter()
             .flatten()
-            .any(|term| matches_term(term, actual))
-    })
+            .any(|branch| branch.as_object().is_some_and(|p| matches_fields(p, event)));
+    }
+    let actual = event.get(key);
+    if let Some(nested) = expected.as_object() {
+        return actual.is_some_and(|value| matches_object(nested, value));
+    }
+    expected
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|term| matches_term(term, actual))
 }
 
 fn matches_term(term: &Value, actual: Option<&Value>) -> bool {
     if let Some(exists) = term.get("exists").and_then(Value::as_bool) {
-        return actual.is_some() == exists;
+        let present = actual.is_some_and(|value| match value {
+            Value::Object(_) => false,
+            Value::Array(items) => !items.is_empty(),
+            _ => true,
+        });
+        return present == exists;
     }
     let Some(value) = actual else { return false };
     if let Some(items) = value.as_array() {
@@ -300,6 +386,67 @@ fn matches_term(term: &Value, actual: Option<&Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::{from_str, json};
+
+    #[test]
+    fn dotted_keys_follow_the_recorded_aws_verdicts() {
+        let x = json!({"detail":{"a":{"b":"x"}}});
+        let y = json!({"detail":{"a":{"b":"y"}}});
+        let dotted = json!({"detail":{"a.b":["x"]}});
+        let array = json!({"detail":{"a":{"b":["z","x"]}}});
+        let literal = json!({"detail":{"a.b":"x"}});
+        let cases = [
+            (dotted.clone(), x.clone(), true),
+            (dotted.clone(), literal.clone(), true),
+            (dotted.clone(), y, false),
+            (dotted, array, true),
+            (json!({"detail.a":["x"]}), json!({"detail":{"a":"x"}}), true),
+            (
+                json!({"detail.a":["x"]}),
+                json!({"detail":{"a":"y"}}),
+                false,
+            ),
+            (
+                json!({"detail":{"a.b":["x"],"a":{"b":["y"]}}}),
+                x.clone(),
+                false,
+            ),
+            (json!({"detail":{"a.b":["x"],"a":{"b":["x"]}}}), x, true),
+            (json!({"detail":{"a":{"b":["x"]}}}), literal, true),
+            (
+                json!({"detail.a.b":["x"],"detail.a.c":["y"]}),
+                json!({"detail":{"a":[{"b":"x"},{"c":"y"}]}}),
+                false,
+            ),
+        ];
+        for (pattern, event, expected) in cases {
+            validate(&pattern).unwrap();
+            assert_eq!(
+                matches(&pattern, &event),
+                expected,
+                "{pattern} against {event}"
+            );
+        }
+    }
+
+    #[test]
+    fn exists_uses_only_present_leaves() {
+        for (detail, present) in [
+            (json!({}), false),
+            (json!({"items":{}}), false),
+            (json!({"items":{"k":"v"}}), false),
+            (json!({"items":[]}), false),
+            (json!({"items":[1]}), true),
+            (json!({"items":null}), true),
+        ] {
+            for exists in [true, false] {
+                let pattern = json!({"detail":{"items":[{"exists":exists}]}});
+                assert_eq!(
+                    matches(&pattern, &json!({"detail":detail})),
+                    present == exists
+                );
+            }
+        }
+    }
 
     #[test]
     fn aws_string_and_address_filters() {

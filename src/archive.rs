@@ -248,7 +248,7 @@ fn keep_after(days: u32, time: i64) -> i64 {
 
 fn busy(db: &Connection, archive: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM replays WHERE archive=?1 AND state='RUNNING')",
+        "SELECT EXISTS(SELECT 1 FROM replays WHERE archive=?1 AND state IN ('STARTING','RUNNING','CANCELLING'))",
         [archive],
         |row| row.get(0),
     )?)
@@ -346,7 +346,7 @@ pub fn write(tx: &Transaction<'_>, operation: Mutation) -> Result<Answer> {
                 return Ok(Answer::invalid("Replay must return to the source bus"));
             }
             let count: u32 = tx.query_row(
-                "SELECT count(*) FROM replays WHERE state='RUNNING'",
+                "SELECT count(*) FROM replays WHERE state IN ('STARTING','RUNNING','CANCELLING')",
                 [],
                 |r| r.get(0),
             )?;
@@ -359,29 +359,28 @@ pub fn write(tx: &Transaction<'_>, operation: Mutation) -> Result<Answer> {
             }
             replay.cutoff = seq;
             replay.keep_after = keep_after(days, time);
-            if tx.execute("INSERT OR IGNORE INTO replays(name,archive,state,started,request) VALUES (?1,?2,'RUNNING',?3,?4)",
+            if tx.execute("INSERT OR IGNORE INTO replays(name,archive,state,started,request) VALUES (?1,?2,'STARTING',?3,?4)",
                 params![name,archive,time,serde_json::to_string(&replay)?])? == 0 {
                 return Ok(Answer::error(400,"ResourceAlreadyExistsException","Replay already exists"));
             }
             Ok(Answer::ok(
-                json!({"ReplayArn":replay.arn,"State":"RUNNING","ReplayStartTime":seconds(time)}),
+                json!({"ReplayArn":replay.arn,"State":"STARTING","ReplayStartTime":seconds(time)}),
             ))
         }
-        Mutation::Cancel { name, time } => {
+        Mutation::Cancel { name, time: _ } => {
             let found = replay_doc(tx, &name)?;
             let Some(doc) = found else {
                 return Ok(Answer::missing());
             };
             if tx.execute(
-                "UPDATE replays SET state='CANCELLED',ended=?2 WHERE name=?1 AND state='RUNNING'",
-                params![name, time],
+                "UPDATE replays SET state='CANCELLING' WHERE name=?1 AND state IN ('STARTING','RUNNING')",
+                [&name],
             )? == 0
-                && doc["State"] != "CANCELLED"
             {
                 return Ok(conflict("Replay has already completed"));
             }
             Ok(Answer::ok(
-                json!({"ReplayArn":doc["ReplayArn"],"State":"CANCELLED"}),
+                json!({"ReplayArn":doc["ReplayArn"],"State":"CANCELLING"}),
             ))
         }
         Mutation::Tick(time) => tick(tx, time),
@@ -562,7 +561,7 @@ pub fn read(db: &Connection, operation: Read) -> Result<Answer> {
 }
 
 const EXPIRED_ARCHIVE: &str = "SELECT a.name FROM archives a WHERE a.days>0
-    AND NOT EXISTS (SELECT 1 FROM replays r WHERE r.archive=a.name AND r.state='RUNNING')
+    AND NOT EXISTS (SELECT 1 FROM replays r WHERE r.archive=a.name AND r.state IN ('STARTING','RUNNING','CANCELLING'))
     AND EXISTS (SELECT 1 FROM archive_events e WHERE e.archive=a.name AND e.captured<?1-a.days*86400000)
     ORDER BY a.name LIMIT 1";
 
@@ -576,6 +575,14 @@ fn prune(tx: &Transaction<'_>, name: &str, time: i64) -> Result<()> {
 }
 
 fn tick(tx: &Transaction<'_>, time: i64) -> Result<Answer> {
+    tx.execute(
+        "UPDATE replays SET state='CANCELLED',ended=?1 WHERE state='CANCELLING'",
+        [time],
+    )?;
+    tx.execute(
+        "UPDATE replays SET state='RUNNING' WHERE state='STARTING'",
+        [],
+    )?;
     let (mut ready, mut moved) = (false, false);
     let mut jobs = tx.prepare("SELECT name,archive,last_time,last_seq,request FROM replays WHERE state='RUNNING' ORDER BY started,name")?;
     let mut jobs = jobs.query([])?;
@@ -670,7 +677,7 @@ pub async fn run(engine: Engine) {
             .db
             .run(move |db| -> Result<bool> {
                 let running = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM replays WHERE state='RUNNING')",
+                    "SELECT EXISTS(SELECT 1 FROM replays WHERE state IN ('STARTING','RUNNING','CANCELLING'))",
                     [],
                     |row| row.get(0),
                 )?;
@@ -749,7 +756,7 @@ mod tests {
                 time,
             },
         )?;
-        assert_eq!(status.body["State"], "CANCELLED");
+        assert_eq!(status.body["State"], "CANCELLING");
         tick(&tx, time + 1)?;
         let replay_count: i64 = tx.query_row(
             "SELECT count(*) FROM events WHERE json_extract(event,'$.replay-name')='run'",
