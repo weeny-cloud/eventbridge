@@ -18,8 +18,8 @@ from time import monotonic, time_ns
 from uuid import uuid4
 
 import nats
-from nats.errors import Error as NatsError
-from nats.js.api import StorageType, StreamConfig
+from nats.errors import Error as NatsError, TimeoutError as NatsTimeout
+from nats.js.api import AckPolicy, ConsumerConfig, StorageType, StreamConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 
@@ -177,8 +177,36 @@ class Weeny:
         return len(rows) == 2 * expected and all(row["outcome"] == "delivered" for row in rows)
 
 
+class NativeConsumer:
+    def __init__(self):
+        self.arrivals = []
+
+    async def start(self, js, name, subject):
+        await js.add_consumer(STREAM, config=ConsumerConfig(
+            durable_name=name, ack_policy=AckPolicy.EXPLICIT, ack_wait=15,
+            num_replicas=3, max_ack_pending=128, filter_subject=subject))
+        self.subscription = await js.pull_subscribe(subject, durable=name, stream=STREAM)
+        self.task = asyncio.create_task(self.receive())
+
+    async def receive(self):
+        while True:
+            try:
+                messages = await self.subscription.fetch(batch=64, timeout=.1)
+            except NatsTimeout:
+                continue
+            when = time_ns()
+            for message in messages:
+                event = json.loads(message.data)
+                self.arrivals.append((event, event["id"], message.metadata.sequence.stream, when))
+            await asyncio.gather(*(message.ack_sync(timeout=3) for message in messages))
+
+    async def close(self):
+        self.task.cancel()
+        with suppress(asyncio.CancelledError):
+            await self.task
+
+
 class JetStream:
-    members = None
 
     def __init__(self, args, path, queue, destination, stack):
         self.members = [NatsNode(args.nats_server, path, f"nats-{n}") for n in range(1, 4)]
@@ -186,16 +214,25 @@ class JetStream:
             stack.callback(node.kill)
             node.start(self.members)
         self.servers = [node.endpoint for node in self.members]
-        self.adapter = Process()
-        stack.callback(self.adapter.kill)
-        self.services = [*self.members, self.adapter]
-        self.args = [
-            sys.executable, str(Path(__file__).with_name("jetstream_adapter.py")),
-            "--servers", ",".join(self.servers), "--sqs-endpoint", queue.endpoint,
-            "--queue", next(iter(queue.queues.values()))["url"], "--https", destination.url,
-            "--concurrency", str(args.per_destination), "--ca", str(destination.ca), "--ready", str(path / "adapter-ready"),
-        ]
         self.path = path
+        self.native = args.backend == "jetstream-native"
+        self.expected = args.events
+        self.targets = () if self.native and args.unmatched else ("receipt", "reporting")
+        self.observers = {name: NativeConsumer() for name in self.targets} if self.native else {}
+        self.services = list(self.members)
+        if not self.native:
+            self.adapter = Process()
+            stack.callback(self.adapter.kill)
+            self.services.append(self.adapter)
+            self.adapter_args = [
+                sys.executable, str(Path(__file__).with_name("jetstream_adapter.py")),
+                "--servers", ",".join(self.servers), "--sqs-endpoint", queue.endpoint,
+                "--queue", next(iter(queue.queues.values()))["url"], "--https", destination.url,
+                "--concurrency", str(args.per_destination), "--ca", str(destination.ca),
+                "--ready", str(path / "adapter-ready"),
+            ]
+            if args.jetstream_pipeline:
+                self.adapter_args.append("--pipeline")
 
     async def start(self):
         def listening(port):
@@ -213,15 +250,26 @@ class JetStream:
         self.js = self.nc.jetstream(timeout=2)
         for trial in range(30):
             try:
-                await self.js.add_stream(config=StreamConfig(name=STREAM, subjects=[SUBJECT],
+                await self.js.add_stream(config=StreamConfig(name=STREAM, subjects=[f"{SUBJECT}.*" if self.native else SUBJECT],
                                                               storage=StorageType.FILE, num_replicas=3))
                 break
             except NatsError:
                 if trial == 29:
                     raise
                 await asyncio.sleep(.3)
-        self.adapter.launch(self.args, self.path / "adapter.log")
-        await asyncio.to_thread(eventual, (self.path / "adapter-ready").is_file, 20)
+        if self.native:
+            for name, observer in self.observers.items():
+                await observer.start(self.js, name, f"{SUBJECT}.paid")
+        else:
+            self.adapter.launch(self.adapter_args, self.path / "adapter.log")
+            await asyncio.to_thread(eventual, (self.path / "adapter-ready").is_file, 20)
+
+    async def close(self):
+        try:
+            for observer in self.observers.values():
+                await observer.close()
+        finally:
+            await self.nc.close()
 
     async def push(self, batch):
         async def one(detail):
@@ -229,7 +277,10 @@ class JetStream:
             event = {"version":"0", "id":event_id, "source":SOURCE, "detail-type":"Invoice paid",
                      "account":ACCOUNT, "region":REGION, "resources":[], "detail":detail,
                      "time":datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")}
-            await self.js.publish(SUBJECT, json.dumps(event, separators=(",", ":"), sort_keys=True).encode(),
+            subject = SUBJECT
+            if self.native:
+                subject += ".paid" if detail["paid"] else ".unmatched"
+            await self.js.publish(subject, json.dumps(event, separators=(",", ":"), sort_keys=True).encode(),
                                   timeout=5)
             return event_id, None
         results = await asyncio.gather(*(one(detail) for detail in batch), return_exceptions=True)
@@ -247,19 +298,23 @@ class JetStream:
             await asyncio.sleep(.1)
         raise RuntimeError("JetStream did not elect a replacement stream leader")
 
-    async def settled(self, _expected):
-        for target in ("receipt", "reporting"):
+    async def settled(self, expected):
+        for target in self.targets:
+            if self.native and self.observers[target].task.done():
+                self.observers[target].task.result()
             info = await self.js.consumer_info(STREAM, target)
             if info.num_pending or info.num_ack_pending:
                 return False
-        return True
+            if self.native and info.ack_floor.consumer_seq != expected:
+                return False
+        return not self.native or (await self.js.stream_info(STREAM)).state.messages == self.expected
 
 
 def p99(values):
     return round(sorted(values)[math.ceil(len(values) * .99) - 1], 3) if values else None
 
 
-def summarize(log, receipts, reporting, started, finished, measurements, fault, settled):
+def summarize(log, arrivals, started, finished, measurements, fault, settled):
     accepted = {event["id"]: event for event in log if event.get("id")}
     wanted = {ident for ident, event in accepted.items() if event["paid"]}
 
@@ -275,17 +330,18 @@ def summarize(log, receipts, reporting, started, finished, measurements, fault, 
                 "duplicates": sum(max(0, counts[event_id] - 1) for event_id in wanted),
                 "unexpected": sorted(counts.keys() - wanted)}
     final_times = [event["ack_ns"] for event in log]
-    final_times.extend(when for _, ident, _, when in [*receipts, *reporting] if ident in wanted)
+    final_times.extend(when for observations in arrivals.values()
+                       for _, ident, _, when in observations if ident in wanted)
     last = max(final_times, default=finished) if settled else finished
     duration = (last - started) / 1e9
     measured = (finished - started) / 1e9
-    queue, https = observed(receipts), observed(reporting)
     return {
         "accepted": len(accepted), "failed_entries": len(log) - len(accepted), "matched": len(wanted),
         "elapsed_s": round(duration, 3), "measured_s": round(measured, 3),
         "accepted_per_s_including_drain": round(len(accepted) / duration, 1),
         "p99_publish_ack_ms": p99([(event["ack_ns"] - event["called_ns"]) / 1e6 for event in accepted.values()]),
-        "sqs": queue, "https": https, "fault": fault,
+        "p99_scheduled_to_ack_ms": p99([(event["ack_ns"] - event["due_ns"]) / 1e6 for event in accepted.values()]),
+        **{name: observed(entries) for name, entries in arrivals.items()}, "fault": fault,
         "cpu_seconds": round(measurements.cpu_seconds, 3),
         "cpu_avg_cores": round(measurements.cpu_seconds / measured, 3),
         "peak_aggregate_rss_mib": round(measurements.peak_rss / (1024 ** 2), 2),
@@ -293,21 +349,32 @@ def summarize(log, receipts, reporting, started, finished, measurements, fault, 
 
 
 async def trial(args, fixture):
-    queue = Queue(args.queue, fixture)
-    receiver = Receiver(fixture, backlog=args.receiver_backlog, keep_alive=args.https_keep_alive)
     facts = None
+    native = args.backend == "jetstream-native"
     with ExitStack() as stack:
-        stack.callback(queue.kill)
-        stack.callback(receiver.stop)
-        queue.start()
-        queue_url, _ = queue.create("receipts")
+        if native:
+            queue = receiver = None
+        else:
+            queue = Queue(args.queue, fixture)
+            receiver = Receiver(fixture, backlog=args.receiver_backlog, keep_alive=args.https_keep_alive)
+            stack.callback(queue.kill)
+            stack.callback(receiver.stop)
+            queue.start()
+            queue_url, _ = queue.create("receipts")
         if args.backend == "weeny":
             broker = Weeny(args, fixture, queue, receiver, stack)
         else:
             broker = JetStream(args, fixture, queue, receiver, stack)
             await broker.start()
-        if not args.fault:
-            receiver.start()
+        if native:
+            arrivals = {name: observer.arrivals for name, observer in broker.observers.items()}
+            services = broker.services
+        else:
+            if not args.fault:
+                receiver.start()
+            receipts = stack.enter_context(ReceiptObserver(queue, queue_url))
+            arrivals = {"sqs": receipts.arrivals, "https": receiver.arrivals}
+            services = [*broker.services, queue]
 
         details = [{"case": f"case-{n}", "paid": not args.unmatched and n % 10 != 9, "padding": "x" * args.padding}
                    for n in range(args.events)]
@@ -317,7 +384,7 @@ async def trial(args, fixture):
         sem = asyncio.Semaphore(8)
 
         async def send(batch, offset):
-            due = begin + offset * 1e9 / args.rate
+            due = begin + offset * 10**9 // args.rate
             await asyncio.sleep(max(0, (due - time_ns()) / 1e9))
             async with sem:
                 called = time_ns()
@@ -327,10 +394,10 @@ async def trial(args, fixture):
                     results = [(None, str(error))] * len(batch)
                 ack = time_ns()
                 responses.extend({"case": detail["case"], "paid": detail["paid"], "called_ns": called,
-                                  "ack_ns": ack, "id": ident, "error": error}
+                                  "due_ns": due, "ack_ns": ack, "id": ident, "error": error}
                                  for detail, (ident, error) in zip(batch, results, strict=True))
 
-        with ReceiptObserver(queue, queue_url) as receipts, CpuMemory([*broker.services, queue]) as metrics:
+        with CpuMemory(services) as metrics:
             begin = time_ns()
             await asyncio.gather(*(send(batch, index * args.batch) for index, batch in enumerate(batches)))
             if args.fault:
@@ -349,8 +416,7 @@ async def trial(args, fixture):
             until = monotonic() + args.timeout
             settled = False
             while monotonic() < until:
-                if len({arrival[1] for arrival in receipts.arrivals}) >= fanout and len({
-                    arrival[1] for arrival in receiver.arrivals}) >= fanout:
+                if all(len({entry[1] for entry in entries}) >= fanout for entries in arrivals.values()):
                     with suppress(NatsError, OSError):
                         if await broker.settled(fanout):
                             settled = True
@@ -363,15 +429,15 @@ async def trial(args, fixture):
                 facts["kill_to_leader_ready_ms"] = round((leader_ready - before) / 1e6, 3)
                 facts["restore_to_last_https_observed_ms"] = round((last - restored) / 1e6, 3) if last else None
         if isinstance(broker, JetStream):
-            await broker.nc.close()
+            await broker.close()
 
-    report = summarize(responses, receipts.arrivals, receiver.arrivals, begin, finish, metrics, facts, settled)
+    report = summarize(responses, arrivals, begin, finish, metrics, facts, settled)
     payload = {"backend": args.backend, "events": args.events, "offered_per_s": args.rate, "batch": args.batch,
                "padding_bytes": args.padding, "per_destination": args.per_destination, "unmatched_only": args.unmatched,
                "receiver_backlog": args.receiver_backlog, "https_keep_alive": args.https_keep_alive, "settled": settled, "host": platform.uname()._asdict(),
                "summary": report, "publishes": responses,
-               "sqs_arrivals": [entry[1:] for entry in receipts.arrivals],
-               "https_arrivals": [entry[1:] for entry in receiver.arrivals]}
+               "jetstream_pipeline": args.jetstream_pipeline,
+               **{f"{name}_arrivals": [entry[1:] for entry in entries] for name, entries in arrivals.items()}}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
     print(json.dumps({"backend": args.backend, "events": args.events, "settled": settled, **report}))
@@ -379,10 +445,10 @@ async def trial(args, fixture):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=("weeny", "jetstream"))
+    parser.add_argument("backend", choices=("weeny", "jetstream", "jetstream-native"))
     parser.add_argument("--eventbridge", type=Path)
     parser.add_argument("--nats-server", type=Path)
-    parser.add_argument("--queue", type=Path, required=True)
+    parser.add_argument("--queue", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--events", type=int, default=300)
@@ -391,6 +457,7 @@ def main():
     parser.add_argument("--per-destination", type=int, default=6)
     parser.add_argument("--padding", type=int, default=950)
     parser.add_argument("--timeout", type=int, default=40)
+    parser.add_argument("--jetstream-pipeline", action="store_true", help="refill each adapter delivery slot independently")
     parser.add_argument("--fault", action="store_true")
     parser.add_argument("--receiver-backlog", type=int, help="override the TLS fixture listener backlog")
     parser.add_argument("--https-keep-alive", action="store_true", help="use a persistent HTTP/1.1 TLS receiver")
@@ -398,8 +465,14 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux" or not 1 <= args.batch <= 10 or args.rate < 1 or args.events < 1 or not 1 <= args.per_destination <= 128:
         parser.error("use Linux, a positive event count and rate, and a batch size from 1 to 10 and a per-destination limit from 1 to 128")
-    if (args.backend == "weeny" and not args.eventbridge) or (args.backend == "jetstream" and not args.nats_server):
+    if (args.backend == "weeny" and not args.eventbridge) or (args.backend != "weeny" and not args.nats_server):
         parser.error("provide the tested backend executable")
+    if args.backend != "jetstream-native" and not args.queue:
+        parser.error("provide --queue for trials with SQS and HTTPS")
+    if args.backend == "jetstream-native" and args.fault:
+        parser.error("--fault needs an HTTPS destination")
+    if args.jetstream_pipeline and args.backend != "jetstream":
+        parser.error("--jetstream-pipeline needs the jetstream delivery adapter")
     args.fixture.mkdir(parents=True, exist_ok=False)
     asyncio.run(trial(args, args.fixture.resolve()))
 

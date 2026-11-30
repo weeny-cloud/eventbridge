@@ -9,17 +9,20 @@ queue="$RUNNER_TEMP/queue/target/release/weeny-queue"
 driver="$RUNNER_TEMP/eventbridge-venv/bin/python"
 "$driver" -m pip install 'nats-py==2.12.0'
 
-revision=ac9df8ff35fbc990df0f4e9a2882121aaa2e4294
-if [[ ${1:-} == --ledger ]]; then
-    revision=e75fc1f605faef73b0667f0c8cfb3f0e0cdb56a5
+binaries=("$state/candidate" "$queue")
+if [[ ${1:-} != --jetstream ]]; then
+    revision=ac9df8ff35fbc990df0f4e9a2882121aaa2e4294
+    if [[ ${1:-} == --ledger ]]; then
+        revision=e75fc1f605faef73b0667f0c8cfb3f0e0cdb56a5
+    fi
+    git fetch --depth=1 origin "$revision"
+    git archive "$revision" | tar -x -C "$state/before"
+    # Separate outputs prevent a cached candidate binary being mistaken for the baseline.
+    cargo build --locked --release --manifest-path "$state/before/Cargo.toml"
+    before="$state/before/target/release/weeny-eventbridge"
+    binaries+=("$before")
 fi
-git fetch --depth=1 origin "$revision"
-git archive "$revision" | tar -x -C "$state/before"
-# Separate outputs prevent a cached candidate binary being mistaken for the baseline.
-cargo build --locked --release --manifest-path "$state/before/Cargo.toml"
-before="$state/before/target/release/weeny-eventbridge"
 
-binaries=("$state/candidate" "$before" "$queue")
 if [[ ${1:-} != --ledger ]]; then
     case "$ARCH" in
         amd64) digest=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797 ;;
@@ -50,18 +53,47 @@ trial() {
         before) broker=(weeny --eventbridge "$before") ;;
         candidate) broker=(weeny --eventbridge "$state/candidate") ;;
         jetstream) broker=(jetstream --nats-server "$nats") ;;
+        pipelined) broker=(jetstream --nats-server "$nats" --jetstream-pipeline) ;;
+        native) broker=(jetstream-native --nats-server "$nats") ;;
     esac
     case "$profile" in
         low) workload=(--events 400 --batch 1 --rate 100) ;;
         burst) workload=(--events 1500 --batch 10 --rate 1000) ;;
         ingest) workload=(--events 1500 --batch 10 --rate 1000 --unmatched) ;;
+        ingest-high) workload=(--events 6000 --batch 10 --rate 5000 --unmatched) ;;
     esac
     "$driver" bench/run.py "${broker[@]}" "${workload[@]}" --queue "$queue" \
         --fixture "$state/$name" --output "$state/results/$name.json"
-    jq -e '.settled and .summary.failed_entries == 0 and
-        ([.summary.sqs,.summary.https] | all(.missing == [] and .unexpected == [] and .duplicates == 0))' \
+    local -a destinations
+    if [[ $build != native ]]; then
+        destinations=(sqs https)
+    elif [[ $profile == burst ]]; then
+        destinations=(receipt reporting)
+    else
+        destinations=()
+    fi
+    jq -e '.settled and .summary.accepted == .events and .summary.failed_entries == 0' \
         "$state/results/$name.json" > /dev/null
+    for destination in "${destinations[@]}"; do
+        jq -e --arg dest "$destination" '.summary.matched as $expected | .summary[$dest] |
+            .observed == $expected and .missing == [] and .unexpected == [] and .duplicates == 0' \
+            "$state/results/$name.json" > /dev/null
+    done
 }
+
+if [[ ${1:-} == --jetstream ]]; then
+    for build in candidate jetstream native pipelined; do trial burst "$build" a; done
+    for build in jetstream pipelined candidate native; do trial burst "$build" b; done
+    for build in native candidate pipelined jetstream; do trial burst "$build" c; done
+    for build in pipelined native jetstream candidate; do trial burst "$build" d; done
+    for profile in ingest ingest-high; do
+        for build in candidate native; do trial "$profile" "$build" a; done
+        for build in native candidate; do trial "$profile" "$build" b; done
+        for build in candidate native; do trial "$profile" "$build" c; done
+        for build in native candidate; do trial "$profile" "$build" d; done
+    done
+    exit
+fi
 
 if [[ ${1:-} == --ledger ]]; then
     for profile in burst low ingest; do

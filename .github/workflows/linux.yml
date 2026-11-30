@@ -55,14 +55,21 @@ jobs:
           name: weeny-eventbridge-linux-${{ matrix.arch }}
           path: dist/
       - name: Compare native Linux performance
-        if: github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'benchmark') || contains(github.event.pull_request.labels.*.name, 'ledger-benchmark'))
+        if: github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'benchmark') || contains(github.event.pull_request.labels.*.name, 'ledger-benchmark') || contains(github.event.pull_request.labels.*.name, 'native-jetstream'))
         env:
           ARCH: ${{ matrix.arch }}
           LEDGER_BENCH: ${{ contains(github.event.pull_request.labels.*.name, 'ledger-benchmark') }}
+          NATIVE_JETSTREAM: ${{ contains(github.event.pull_request.labels.*.name, 'native-jetstream') }}
         run: |
-          if [[ "$LEDGER_BENCH" == true ]]; then bash bench/native.sh --ledger; else bash bench/native.sh; fi
+          if [[ "$NATIVE_JETSTREAM" == true ]]; then
+            bash bench/native.sh --jetstream
+          elif [[ "$LEDGER_BENCH" == true ]]; then
+            bash bench/native.sh --ledger
+          else
+            bash bench/native.sh
+          fi
       - name: Upload native benchmark traces
-        if: always() && github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'benchmark') || contains(github.event.pull_request.labels.*.name, 'ledger-benchmark'))
+        if: always() && github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'benchmark') || contains(github.event.pull_request.labels.*.name, 'ledger-benchmark') || contains(github.event.pull_request.labels.*.name, 'native-jetstream'))
         uses: actions/upload-artifact@v4
         with:
           name: native-benchmark-${{ matrix.arch }}

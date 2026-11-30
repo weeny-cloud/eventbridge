@@ -60,10 +60,10 @@ async def run(args):
                 return
         await message.ack_sync(timeout=3)
 
-    async def worker(sub, target):
+    async def worker(sub, target, batch_size):
         while True:
             try:
-                batch = await sub.fetch(batch=args.concurrency, timeout=.05)
+                batch = await sub.fetch(batch=batch_size, timeout=.05)
                 await asyncio.gather(*(deliver(message, target) for message in batch))
             except (NatsTimeout, NatsError):
                 await asyncio.sleep(.02)
@@ -73,8 +73,10 @@ async def run(args):
         await js.add_consumer(STREAM, config=ConsumerConfig(
             durable_name=target, ack_policy=AckPolicy.EXPLICIT, ack_wait=15,
             num_replicas=3, max_ack_pending=128, filter_subject=SUBJECT))
-        sub = await js.pull_subscribe(SUBJECT, durable=target, stream=STREAM)
-        tasks.append(asyncio.create_task(worker(sub, target)))
+        slots, batch_size = (args.concurrency, 1) if args.pipeline else (1, args.concurrency)
+        for _ in range(slots):
+            sub = await js.pull_subscribe(SUBJECT, durable=target, stream=STREAM)
+            tasks.append(asyncio.create_task(worker(sub, target, batch_size)))
     Path(args.ready).touch()
     await asyncio.gather(*tasks)
 
@@ -84,6 +86,7 @@ def main():
     for field in ("servers", "queue", "sqs-endpoint", "https", "ca", "ready"):
         parser.add_argument(f"--{field}", required=True)
     parser.add_argument("--concurrency", type=int, default=6)
+    parser.add_argument("--pipeline", action="store_true")
     asyncio.run(run(parser.parse_args()))
 
 
