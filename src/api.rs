@@ -489,7 +489,7 @@ fn parse_operation(
                 .into_iter()
                 .map(|entry| entry.map(|(event, _)| event))
                 .collect();
-            Ok(Operation::Write(Command::Publish(store::PublishBatch {
+            Ok(Operation::Write(Command::PublishAws(store::PublishBatch {
                 time,
                 entries,
             })))
@@ -729,7 +729,7 @@ fn parse_operation(
                     time,
                 }
             };
-            Ok(Operation::Write(Command::Archive(mutation)))
+            Ok(Operation::Write(Command::ArchiveAws(mutation)))
         }
         "DescribeArchive" | "DeleteArchive" => {
             let input: crate::archive::ArchiveKey = parse(body)?;
@@ -739,7 +739,7 @@ fn parse_operation(
                     input.archive_name,
                 )))
             } else {
-                Ok(Operation::Write(Command::Archive(
+                Ok(Operation::Write(Command::ArchiveAws(
                     crate::archive::Mutation::Delete(input.archive_name),
                 )))
             }
@@ -748,11 +748,9 @@ fn parse_operation(
             let input: crate::archive::ReplayInput = parse(body)?;
             valid(name_valid(&input.replay_name, 64), "Invalid replay name")?;
             description(input.description.as_deref())?;
-            Ok(Operation::Write(Command::Archive(crate::archive::start(
-                config,
-                input,
-                now(),
-            )?)))
+            Ok(Operation::Write(Command::ArchiveAws(
+                crate::archive::start(config, input, now())?,
+            )))
         }
         "CancelReplay" | "DescribeReplay" => {
             let input: crate::archive::ReplayKey = parse(body)?;
@@ -762,7 +760,7 @@ fn parse_operation(
                     input.replay_name,
                 )))
             } else {
-                Ok(Operation::Write(Command::Archive(
+                Ok(Operation::Write(Command::ArchiveAws(
                     crate::archive::Mutation::Cancel {
                         name: input.replay_name,
                         time: now(),

@@ -88,7 +88,7 @@ impl Publisher {
 }
 
 async fn write_one(raft: &Raft, batch: PublishBatch, slot: OwnedSemaphorePermit) -> Answer {
-    let Ok(result) = raft.client_write_ff(Command::Publish(batch)).await else {
+    let Ok(result) = raft.client_write_ff(Command::PublishAws(batch)).await else {
         return Answer::unavailable();
     };
     // A caller can time out after Raft accepts the proposal. The task retains
@@ -144,9 +144,9 @@ async fn run(raft: Raft, mut inbox: mpsc::Receiver<Request>, slots: Arc<Semaphor
 
         let single = batches.len() == 1;
         let command = if single {
-            Command::Publish(batches.pop().unwrap())
+            Command::PublishAws(batches.pop().unwrap())
         } else {
-            Command::PublishGroup(batches)
+            Command::PublishGroupAws(batches)
         };
         // Submit in queue order. Each waiter still needs the committed apply
         // result, even though the next group can be submitted in the meantime.
@@ -193,7 +193,7 @@ mod tests {
         };
         let budget = group_bytes(&batch);
         assert!(
-            serde_json::to_vec(&Command::PublishGroup(vec![batch]))
+            serde_json::to_vec(&Command::PublishGroupAws(vec![batch]))
                 .unwrap()
                 .len()
                 <= budget

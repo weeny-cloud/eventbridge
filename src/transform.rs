@@ -61,7 +61,8 @@ impl InputTransformer {
                     metadata.remove("detail");
                     Value::Object(metadata)
                 }
-                name => project(event, self.input_paths_map.get(name)?).unwrap_or(Value::Null),
+                name => project(event, self.input_paths_map.get(name)?)
+                    .unwrap_or_else(|| Value::String(String::new())),
             })
         })
     }
@@ -86,11 +87,8 @@ impl InputTransformer {
                 }
                 let value = resolve(name)?;
                 let encoded = if quoted {
-                    let text = match &value {
-                        Value::String(text) => text.clone(),
-                        Value::Null => String::new(),
-                        value => value.to_string(),
-                    };
+                    let mut text = String::new();
+                    append_template_text(&mut text, &value);
                     let quoted = serde_json::to_string(&text).ok()?;
                     quoted[1..quoted.len() - 1].to_owned()
                 } else {
@@ -119,6 +117,35 @@ impl InputTransformer {
     }
 }
 
+fn append_template_text(out: &mut String, value: &Value) {
+    match value {
+        Value::String(text) => out.push_str(text),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                append_template_text(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            out.push('{');
+            for (index, (key, value)) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(key);
+                out.push(':');
+                append_template_text(out, value);
+            }
+            out.push('}');
+        }
+        literal => out.push_str(&literal.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +165,38 @@ mod tests {
             json!({"ids":[1,2],"message":"Note: text \"quoted\"","rule":"rule"})
         );
     }
+    #[test]
+    fn templates_follow_recorded_missing_null_and_array_rendering() {
+        let transformer: InputTransformer = serde_json::from_value(json!({
+            "InputPathsMap":{
+                "missing":"$.items[9]","null":"$.empty","items":"$.items"
+            },
+            "InputTemplate":r#"{"missing":<missing>,"value":<null>,"nullText":"<null>","arrayText":"<items>"}"#
+        })).unwrap();
+        transformer.validate().unwrap();
+        let event = json!({"empty":null,"items":["hi",{"key":"value"}]});
+        let rendered = transformer.render(&event, "example/rule", 0).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&rendered).unwrap(),
+            json!({"missing":"","value":null,"nullText":"null","arrayText":"[hi,{key:value}]"})
+        );
+    }
+
+    #[test]
+    fn quoted_container_references_escape_the_original_text_once() {
+        let transformer: InputTransformer = serde_json::from_value(json!({
+            "InputPathsMap":{"items":"$.items"},
+            "InputTemplate":r#"{"text":"<items>"}"#
+        }))
+        .unwrap();
+        let event = json!({"items":[{"k\t": "a\\b\"c"}]});
+        let rendered = transformer.render(&event, "example/rule", 0).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&rendered).unwrap(),
+            json!({"text":"[{k\t:a\\b\"c}]"})
+        );
+    }
+
     #[test]
     fn output_limit_includes_the_template_suffix() {
         let transformer: InputTransformer = serde_json::from_value(json!({
