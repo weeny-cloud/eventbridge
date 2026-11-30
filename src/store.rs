@@ -79,18 +79,27 @@ impl Database {
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
+    pub fn open_reader(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self(Arc::new(Mutex::new(conn))))
+    }
+
     pub async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || {
-            f(&mut db
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner))
-        })
-        .await?
+        tokio::task::spawn_blocking(move || db.with_connection(f)).await?
+    }
+
+    pub(crate) fn with_connection<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        f(&mut self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     pub fn start_checkpoints(&self, path: &Path) -> Result<std::sync::mpsc::Sender<()>> {
@@ -227,15 +236,22 @@ fn sync_parent(path: &Path) -> Result<()> {
 pub struct Answer {
     pub status: u16,
     pub body: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_ready: bool,
 }
 
 impl Answer {
     pub fn ok(body: Value) -> Self {
-        Self { status: 200, body }
+        Self {
+            status: 200,
+            body,
+            delivery_ready: false,
+        }
     }
     pub fn error(status: u16, code: &str, message: impl Into<String>) -> Self {
         Self {
             status,
+            delivery_ready: false,
             body: json!({"__type":code,"Message":message.into()}),
         }
     }
@@ -257,10 +273,8 @@ impl Answer {
 #[derive(Deserialize, Serialize)]
 pub enum Command {
     Catalog(catalog::Mutation),
-    Publish {
-        time: i64,
-        entries: Vec<Result<PublishEvent, EntryError>>,
-    },
+    Publish(PublishBatch),
+    PublishGroup(Vec<PublishBatch>),
     Claim {
         time: i64,
         limit: usize,
@@ -281,7 +295,8 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Catalog(_) => "Catalog",
-            Self::Publish { .. } => "Publish",
+            Self::Publish(_) => "Publish",
+            Self::PublishGroup(_) => "PublishGroup",
             Self::Claim { .. } => "Claim",
             Self::Dispatch { .. } => "Dispatch",
             Self::Complete { .. } => "Complete",
@@ -290,10 +305,16 @@ impl std::fmt::Debug for Command {
 }
 
 #[derive(Deserialize, Serialize)]
+pub struct PublishBatch {
+    pub time: i64,
+    pub entries: Vec<Result<PublishEvent, EntryError>>,
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct PublishEvent {
     pub id: String,
     pub bus: String,
-    pub event: Value,
+    pub event: Box<serde_json::value::RawValue>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -322,20 +343,55 @@ pub fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
     Ok(serde_json::from_slice(data)?)
 }
 
-pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Answer> {
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub enum Applied {
+    Api(Answer),
+    Group(Vec<Answer>),
+    Dispatch(Vec<Work>),
+}
+
+impl Applied {
+    pub fn into_answer(self) -> Answer {
+        match self {
+            Self::Api(answer) => answer,
+            _ => Answer::unavailable(),
+        }
+    }
+}
+
+// Ingress already validates each Detail as a standalone JSON object. Keep the
+// same depth budget when reading that value inside its stored envelope.
+fn decode_event(raw: &str) -> serde_json::Result<Value> {
+    match serde_json::from_str(raw) {
+        Ok(event) => Ok(event),
+        Err(_) => {
+            let fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_str(raw)?;
+            fields
+                .into_iter()
+                .map(|(name, field)| Ok((name, serde_json::from_str(field.get())?)))
+                .collect::<serde_json::Result<serde_json::Map<_, _>>>()
+                .map(Value::Object)
+        }
+    }
+}
+
+pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Applied> {
     match command {
-        Command::Catalog(mutation) => catalog::write(tx, mutation),
-        Command::Publish { time, entries } => publish(tx, time, entries),
+        Command::Catalog(mutation) => catalog::write(tx, mutation).map(Applied::Api),
+        Command::Publish(batch) => publish(tx, batch.time, batch.entries).map(Applied::Api),
+        Command::PublishGroup(batches) => {
+            let answers = batches
+                .into_iter()
+                .map(|batch| publish(tx, batch.time, batch.entries))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Applied::Group(answers))
+        }
         Command::Claim {
             time,
             limit,
             per_destination,
-        } => Ok(Answer::ok(serde_json::to_value(claim(
-            tx,
-            time,
-            limit,
-            per_destination,
-        )?)?)),
+        } => Ok(Applied::Dispatch(claim(tx, time, limit, per_destination)?)),
         Command::Dispatch {
             outcomes,
             time,
@@ -345,16 +401,11 @@ pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Answer> {
             for outcome in outcomes {
                 complete(tx, outcome)?;
             }
-            Ok(Answer::ok(serde_json::to_value(claim(
-                tx,
-                time,
-                limit,
-                per_destination,
-            )?)?))
+            Ok(Applied::Dispatch(claim(tx, time, limit, per_destination)?))
         }
         Command::Complete { outcome } => {
             complete(tx, outcome)?;
-            Ok(Answer::ok(json!({})))
+            Ok(Applied::Api(Answer::ok(json!({}))))
         }
     }
 }
@@ -366,7 +417,8 @@ fn publish(
 ) -> Result<Answer> {
     let mut responses = Vec::with_capacity(entries.len());
     let mut failures = 0;
-    let mut buses = std::collections::BTreeMap::<String, Vec<PublishEvent>>::new();
+    let mut delivery_ready = false;
+    let mut buses = std::collections::BTreeMap::<String, Vec<_>>::new();
     let mut insert_event = tx.prepare_cached("INSERT INTO events VALUES(?1,?2,?3,?4)")?;
     for entry in entries {
         match entry {
@@ -375,14 +427,12 @@ fn publish(
                 responses.push(serde_json::to_value(error)?);
             }
             Ok(entry) => {
-                insert_event.execute(params![
-                    entry.id,
-                    entry.bus,
-                    time,
-                    entry.event.to_string()
-                ])?;
+                insert_event.execute(params![entry.id, entry.bus, time, entry.event.get()])?;
                 responses.push(json!({"EventId":entry.id}));
-                buses.entry(entry.bus.clone()).or_default().push(entry);
+                buses
+                    .entry(entry.bus)
+                    .or_default()
+                    .push((entry.id, entry.event));
             }
         }
     }
@@ -396,29 +446,44 @@ fn publish(
         VALUES(?1,?2,?3,?4,?5,?6,?4)",
     )?;
     for (bus, events) in buses {
-        let mut rules = active_rules.query([&bus])?;
-        while let Some(rule) = rules.next()? {
-            let pattern: Value = serde_json::from_str(&rule.get::<_, String>(2)?)?;
+        let mut rules = active_rules
+            .query_map([&bus], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .peekable();
+        if rules.peek().is_none() {
+            continue;
+        }
+        let events = events
+            .into_iter()
+            .map(|(id, event)| Ok((id, decode_event(event.get())?)))
+            .collect::<Result<Vec<_>>>()?;
+        for rule in rules {
+            let (rule_arn, rule_name, pattern) = rule?;
+            let pattern: Value = serde_json::from_str(&pattern)?;
             let matches: Vec<_> = events
                 .iter()
-                .filter(|e| pattern::matches(&pattern, &e.event))
+                .filter(|(_, event)| pattern::matches(&pattern, event))
                 .collect();
             if matches.is_empty() {
                 continue;
             }
-            let rule_arn: String = rule.get(0)?;
-            let rule_name: String = rule.get(1)?;
             let mut rows = targets.query(params![bus, rule_name])?;
             while let Some(row) = rows.next()? {
                 let target_id: String = row.get(0)?;
                 let destination: String = row.get(1)?;
                 let target: String = row.get(2)?;
-                for entry in &matches {
-                    let id =
-                        auth::digest(format!("{}\0{rule_arn}\0{target_id}", entry.id).as_bytes());
+                for (id, _) in &matches {
+                    let delivery_id =
+                        auth::digest(format!("{id}\0{rule_arn}\0{target_id}").as_bytes());
+                    delivery_ready = true;
                     insert_delivery.execute(params![
+                        delivery_id,
                         id,
-                        entry.id,
                         rule_arn,
                         time,
                         target,
@@ -428,12 +493,12 @@ fn publish(
             }
         }
     }
-    Ok(Answer::ok(
-        json!({"Entries":responses,"FailedEntryCount":failures}),
-    ))
+    let mut answer = Answer::ok(json!({"Entries":responses,"FailedEntryCount":failures}));
+    answer.delivery_ready = delivery_ready;
+    Ok(answer)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Work {
     pub id: String,
     pub event_id: String,
@@ -646,7 +711,7 @@ fn claim(
             id: run.id,
             event_id: run.event_id,
             rule_arn: run.rule_arn,
-            event: serde_json::from_str(&body)?,
+            event: decode_event(&body)?,
             target: run.target,
             attempt,
             phase_attempt,
@@ -909,7 +974,7 @@ pub fn event(db: &Connection, id: &str) -> Result<Answer> {
     let Some((bus, accepted, raw)) = record else {
         return Ok(Answer::missing());
     };
-    let event: Value = serde_json::from_str(&raw)?;
+    let event = decode_event(&raw)?;
     Ok(Answer::ok(
         json!({"bus":bus,"accepted_at_ms":accepted,"event":event}),
     ))
@@ -967,6 +1032,60 @@ mod tests {
         )
         .unwrap();
         id
+    }
+
+    #[test]
+    fn stored_envelope_round_trips_each_supported_detail_depth() {
+        // Ingress validates the Detail separately from the fields added by the bus.
+        let mut detail = json!({});
+        for _ in 0..128 {
+            let raw = serde_json::to_string(&detail).unwrap();
+            if let Ok(accepted) = serde_json::from_str::<Value>(&raw) {
+                let event = json!({"source":"test","detail":accepted});
+                assert_eq!(decode_event(&event.to_string()).unwrap(), event);
+            }
+            detail = json!({"child":detail});
+        }
+    }
+
+    #[test]
+    fn grouped_requests_keep_order_timestamps_errors_and_legacy_wire_shape() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        let tx = db.transaction()?;
+        let legacy = r#"{"Publish":{"time":11,"entries":[{"Ok":{"id":"e1","bus":"b","event":{"id":"e1","detail":{"v":1.0}}}},{"Err":{"ErrorCode":"Invalid","ErrorMessage":"bad"}}]}}"#;
+        let Command::Publish(first) = decode::<Command>(legacy.as_bytes())? else {
+            panic!("legacy publish")
+        };
+        let second = PublishBatch {
+            time: 22,
+            entries: vec![Ok(PublishEvent {
+                bus: "b".into(),
+                id: "e2".into(),
+                event: serde_json::value::to_raw_value(&json!({"id":"e2"}))?,
+            })],
+        };
+        let wire = encode(&Command::PublishGroup(vec![first, second]))?;
+        let Applied::Group(parts) = apply(&tx, decode(&wire)?)? else {
+            panic!("expected grouped publish results")
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(!parts[0].delivery_ready && !parts[1].delivery_ready);
+        assert_eq!(
+            parts[0].body["Entries"],
+            json!([{"EventId":"e1"},{"ErrorCode":"Invalid","ErrorMessage":"bad"}])
+        );
+        assert_eq!(parts[1].body["Entries"], json!([{"EventId":"e2"}]));
+        assert_eq!(parts[0].body["FailedEntryCount"], 1);
+        assert_eq!(
+            tx.query_row(
+                "SELECT group_concat(accepted) FROM (SELECT accepted FROM events ORDER BY id)",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "11,22"
+        );
+        Ok(())
     }
 
     #[test]

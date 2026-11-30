@@ -1,4 +1,4 @@
-use crate::store::{self, Answer, Command, Database, SNAPSHOT_TABLES, decode, encode};
+use crate::store::{self, Answer, Applied, Command, Database, SNAPSHOT_TABLES, decode, encode};
 use anyhow::Result;
 use openraft::{
     BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, RaftLogReader,
@@ -14,7 +14,7 @@ use std::{
     ops::{Bound, RangeBounds},
 };
 
-openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Answer);
+openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Applied);
 
 pub type Raft = openraft::Raft<TypeConfig>;
 type Membership = StoredMembership<u64, BasicNode>;
@@ -32,16 +32,43 @@ fn storage_error(err: anyhow::Error) -> StorageError<u64> {
 }
 
 #[derive(Clone)]
-pub struct Storage(pub Database);
+pub struct Storage {
+    writer: Database,
+    reader: Database,
+    commits: tokio::sync::mpsc::Sender<CommitRequest>,
+}
 
 impl Storage {
+    pub fn new(writer: Database, path: &std::path::Path) -> Result<Self> {
+        let reader = Database::open_reader(path)?;
+        let (commits, inbox) = tokio::sync::mpsc::channel(4);
+        let db = writer.clone();
+        std::thread::Builder::new()
+            .name("raft-commit".into())
+            .spawn(move || commit_worker(db, inbox))?;
+        Ok(Self {
+            writer,
+            reader,
+            commits,
+        })
+    }
+
+    async fn commit(&self, operation: LogWrite) -> Result<Vec<Applied>> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.commits
+            .send(CommitRequest { operation, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("Raft writer stopped"))?;
+        result.await?.map_err(anyhow::Error::msg)
+    }
+
     // The OpenRaft trait fixes the RPC and storage error types.
     #[allow(clippy::result_large_err)]
     async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> StoreResult<T> {
-        self.0.run(f).await.map_err(storage_error)
+        self.writer.run(f).await.map_err(storage_error)
     }
 }
 
@@ -66,6 +93,115 @@ fn put<T: Serialize>(db: &Connection, key: &str, value: &T) -> Result<()> {
     put_bytes(db, key, &encode(value)?)
 }
 
+const SNAPSHOT_PART_BYTES: usize = 1024 * 1024;
+
+fn save_snapshot(tx: &rusqlite::Transaction<'_>, data: &[u8]) -> Result<()> {
+    tx.execute("DELETE FROM raft_meta WHERE key GLOB 'snapshot_part_*' OR key IN ('snapshot','snapshot_length')", [])?;
+    if data.len() <= SNAPSHOT_PART_BYTES {
+        return put_bytes(tx, "snapshot", data);
+    }
+    put(tx, "snapshot_length", &data.len())?;
+    for (index, part) in data.chunks(SNAPSHOT_PART_BYTES).enumerate() {
+        put_bytes(tx, &format!("snapshot_part_{index}"), part)?;
+    }
+    Ok(())
+}
+
+fn load_snapshot(db: &Connection) -> Result<Vec<u8>> {
+    if let Some(data) = get_bytes(db, "snapshot")? {
+        return Ok(data);
+    }
+    let len: usize =
+        get(db, "snapshot_length")?.ok_or_else(|| anyhow::anyhow!("snapshot data missing"))?;
+    let mut data = Vec::new();
+    for index in 0..len.div_ceil(SNAPSHOT_PART_BYTES) {
+        let part = get_bytes(db, &format!("snapshot_part_{index}"))?
+            .ok_or_else(|| anyhow::anyhow!("snapshot part {index} missing"))?;
+        anyhow::ensure!(
+            part.len() == (len - data.len()).min(SNAPSHOT_PART_BYTES),
+            "invalid snapshot part length"
+        );
+        data.extend_from_slice(&part);
+    }
+    Ok(data)
+}
+
+enum LogWrite {
+    Append(Vec<Entry<TypeConfig>>),
+    Apply(Vec<Entry<TypeConfig>>),
+}
+
+impl LogWrite {
+    fn execute(self, tx: &rusqlite::Transaction<'_>) -> Result<Vec<Applied>> {
+        match self {
+            Self::Append(entries) => {
+                let mut stmt = tx.prepare_cached("INSERT INTO raft_log VALUES(?1,?2) ON CONFLICT(idx) DO UPDATE SET entry=excluded.entry")?;
+                for entry in entries {
+                    stmt.execute(params![entry.log_id.index, encode(&entry)?])?;
+                }
+                Ok(Vec::new())
+            }
+            Self::Apply(entries) => {
+                let mut results = Vec::with_capacity(entries.len());
+                if let Some(last) = entries.last() {
+                    put(tx, "applied", &last.log_id)?;
+                }
+                for entry in entries {
+                    let answer = match entry.payload {
+                        EntryPayload::Blank => Applied::Api(Answer::ok(serde_json::Value::Null)),
+                        EntryPayload::Membership(m) => {
+                            put(tx, "membership", &Membership::new(Some(entry.log_id), m))?;
+                            Applied::Api(Answer::ok(serde_json::Value::Null))
+                        }
+                        EntryPayload::Normal(command) => store::apply(tx, command)?,
+                    };
+                    results.push(answer);
+                }
+                Ok(results)
+            }
+        }
+    }
+}
+
+struct CommitRequest {
+    operation: LogWrite,
+    reply: tokio::sync::oneshot::Sender<Result<Vec<Applied>, String>>,
+}
+
+// Only already committed state-machine work is eligible for Apply. A concurrent
+// append can share the same fsync; both callers get their answers after commit.
+fn commit_worker(db: Database, mut inbox: tokio::sync::mpsc::Receiver<CommitRequest>) {
+    while let Some(first) = inbox.blocking_recv() {
+        let mut requests = vec![first];
+        while let Ok(next) = inbox.try_recv() {
+            requests.push(next);
+        }
+        let (operations, replies): (Vec<_>, Vec<_>) =
+            requests.into_iter().map(|r| (r.operation, r.reply)).unzip();
+        let commit = db.with_connection(|conn| {
+            let tx = conn.transaction()?;
+            let results = operations
+                .into_iter()
+                .map(|op| op.execute(&tx))
+                .collect::<Result<Vec<_>>>()?;
+            tx.commit()?;
+            Ok(results)
+        });
+        match commit {
+            Ok(results) => {
+                for (reply, result) in replies.into_iter().zip(results) {
+                    let _ = reply.send(Ok(result));
+                }
+            }
+            Err(err) => {
+                for reply in replies {
+                    let _ = reply.send(Err(format!("{err:#}")));
+                }
+            }
+        }
+    }
+}
+
 impl RaftLogReader<TypeConfig> for Storage {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
         &mut self,
@@ -85,18 +221,51 @@ impl RaftLogReader<TypeConfig> for Storage {
         if start > i64::MAX as u64 || end < start {
             return Ok(Vec::new());
         }
-        self.run(move |db| {
-            let mut stmt = db.prepare_cached(
-                "SELECT entry FROM raft_log WHERE idx BETWEEN ?1 AND ?2 ORDER BY idx",
-            )?;
-            let mut rows = stmt.query(params![start, end.min(i64::MAX as u64)])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(decode(&row.get::<_, Vec<u8>>(0)?)?);
-            }
-            Ok(out)
-        })
-        .await
+        self.read_range(start, end, usize::MAX)
+            .await
+            .map_err(storage_error)
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> StoreResult<Vec<Entry<TypeConfig>>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        self.read_range(start, end - 1, 256 * 1024)
+            .await
+            .map_err(storage_error)
+    }
+}
+
+impl Storage {
+    async fn read_range(
+        &self,
+        start: u64,
+        end: u64,
+        byte_limit: usize,
+    ) -> Result<Vec<Entry<TypeConfig>>> {
+        self.reader
+            .run(move |db| {
+                let mut stmt = db.prepare_cached(
+                    "SELECT entry FROM raft_log WHERE idx BETWEEN ?1 AND ?2 ORDER BY idx",
+                )?;
+                let mut rows = stmt.query(params![start, end.min(i64::MAX as u64)])?;
+                let mut out = Vec::new();
+                let mut remaining = byte_limit;
+                while let Some(row) = rows.next()? {
+                    let raw = row.get_ref(0)?.as_blob()?;
+                    if !out.is_empty() && raw.len() > remaining {
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(raw.len());
+                    out.push(decode(raw)?);
+                }
+                Ok(out)
+            })
+            .await
     }
 }
 
@@ -141,15 +310,11 @@ impl RaftLogStorage<TypeConfig> for Storage {
         I: IntoIterator<Item = Entry<TypeConfig>> + Send,
         I::IntoIter: Send,
     {
-        let entries: Vec<_> = entries.into_iter().collect();
-        let result = self.run(move |db| {
-            let tx = db.transaction()?;
-            let mut stmt = tx.prepare_cached("INSERT INTO raft_log VALUES(?1,?2) ON CONFLICT(idx) DO UPDATE SET entry=excluded.entry")?;
-            for entry in entries { stmt.execute(params![entry.log_id.index,encode(&entry)?])?; }
-            drop(stmt);
-            tx.commit()?;
-            Ok(())
-        }).await;
+        let result = self
+            .commit(LogWrite::Append(entries.into_iter().collect()))
+            .await
+            .map(|_| ())
+            .map_err(storage_error);
         callback.log_io_completed(
             result
                 .as_ref()
@@ -191,33 +356,14 @@ impl RaftStateMachine<TypeConfig> for Storage {
         .await
     }
 
-    async fn apply<I>(&mut self, entries: I) -> StoreResult<Vec<Answer>>
+    async fn apply<I>(&mut self, entries: I) -> StoreResult<Vec<Applied>>
     where
         I: IntoIterator<Item = Entry<TypeConfig>> + Send,
         I::IntoIter: Send,
     {
-        let entries: Vec<_> = entries.into_iter().collect();
-        self.run(move |db| {
-            let tx = db.transaction()?;
-            let mut results = Vec::with_capacity(entries.len());
-            if let Some(last) = entries.last() {
-                put(&tx, "applied", &last.log_id)?;
-            }
-            for entry in entries {
-                let answer = match entry.payload {
-                    EntryPayload::Blank => Answer::ok(serde_json::Value::Null),
-                    EntryPayload::Membership(m) => {
-                        put(&tx, "membership", &Membership::new(Some(entry.log_id), m))?;
-                        Answer::ok(serde_json::Value::Null)
-                    }
-                    EntryPayload::Normal(command) => store::apply(&tx, command)?,
-                };
-                results.push(answer);
-            }
-            tx.commit()?;
-            Ok(results)
-        })
-        .await
+        self.commit(LogWrite::Apply(entries.into_iter().collect()))
+            .await
+            .map_err(storage_error)
     }
 
     async fn get_snapshot_builder(&mut self) -> Self {
@@ -257,7 +403,7 @@ impl RaftStateMachine<TypeConfig> for Storage {
             }
             put(&tx, "membership", &meta.last_membership)?;
             put(&tx, "snapshot_meta", &meta)?;
-            put_bytes(&tx, "snapshot", &data)?;
+            save_snapshot(&tx, &data)?;
             tx.commit()?;
             Ok(())
         })
@@ -269,8 +415,7 @@ impl RaftStateMachine<TypeConfig> for Storage {
             let Some(meta) = get(db, "snapshot_meta")? else {
                 return Ok(None);
             };
-            let data = get_bytes(db, "snapshot")?
-                .ok_or_else(|| anyhow::anyhow!("snapshot data missing"))?;
+            let data = load_snapshot(db)?;
             Ok(Some(Snapshot {
                 meta,
                 snapshot: Box::new(Cursor::new(data)),
@@ -319,7 +464,7 @@ impl RaftSnapshotBuilder<TypeConfig> for Storage {
             }
             let data = encode(&tables)?;
             put(&tx, "snapshot_meta", &meta)?;
-            put_bytes(&tx, "snapshot", &data)?;
+            save_snapshot(&tx, &data)?;
             tx.commit()?;
             Ok(Snapshot {
                 meta,
@@ -351,10 +496,120 @@ mod tests {
                 std::env::temp_dir().join(format!("eventbridge-raft-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&path).map_err(|e| storage_error(e.into()))?;
             let guard = Scratch(path);
-            let storage =
-                Storage(Database::open(&guard.0.join("raft.sqlite")).map_err(storage_error)?);
+            let storage = Storage::new(
+                Database::open(&guard.0.join("raft.sqlite")).map_err(storage_error)?,
+                &guard.0.join("raft.sqlite"),
+            )
+            .map_err(storage_error)?;
             Ok((guard, storage.clone(), storage))
         }
+    }
+
+    fn entry(index: u64, padding: usize) -> Entry<TypeConfig> {
+        serde_json::from_value(serde_json::json!({
+            "log_id":{"leader_id":{"term":1,"node_id":1},"index":index},
+            "payload":{"Normal":{"Publish":{"time":1,"entries":[{"Ok":{
+                "id":index.to_string(),"bus":"default","event":{"padding":"x".repeat(padding)}
+            }}]}}}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replication_reads_contiguous_prefix_and_makes_progress_on_large_entries() {
+        let (_guard, mut store, _) = Builder.build().await.unwrap();
+        let entries = vec![
+            entry(1, 100),
+            entry(2, 100),
+            entry(3, 300_000),
+            entry(4, 100),
+        ];
+        store.commit(LogWrite::Append(entries)).await.unwrap();
+        for (start, end, expected) in [
+            (1, 5, vec![1, 2]),
+            (3, 5, vec![3]),
+            (4, 5, vec![4]),
+            (5, 5, vec![]),
+        ] {
+            let entries = store.limited_get_log_entries(start, end).await.unwrap();
+            assert_eq!(
+                entries.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert_eq!(store.try_get_log_entries(1..5).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn shared_commit_rolls_back_both_operations_on_failure() {
+        let (_guard, store, _) = Builder.build().await.unwrap();
+        store.run(|db| {
+            db.execute_batch("CREATE TRIGGER fail_fixture BEFORE INSERT ON raft_log BEGIN SELECT RAISE(ABORT,'fixture failure'); END")?;
+            Ok(())
+        }).await.unwrap();
+        let (queue, receiver) = tokio::sync::mpsc::channel(2);
+        let mut results = Vec::new();
+        for operation in [
+            LogWrite::Apply(vec![entry(1, 1)]),
+            LogWrite::Append(vec![entry(2, 1)]),
+        ] {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            queue.try_send(CommitRequest { operation, reply }).unwrap();
+            results.push(result);
+        }
+        drop(queue);
+        let db = store.writer.clone();
+        tokio::task::spawn_blocking(move || commit_worker(db, receiver))
+            .await
+            .unwrap();
+        for result in results {
+            assert!(
+                result
+                    .await
+                    .unwrap()
+                    .is_err_and(|message| message.contains("fixture failure"))
+            );
+        }
+        store
+            .run(|db| {
+                assert!(get_bytes(db, "applied")?.is_none());
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, u64>(0))?,
+                    0
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_parts_replace_legacy_data_atomically() {
+        let (_guard, store, _) = Builder.build().await.unwrap();
+        store
+            .run(|db| {
+                let tx = db.transaction()?;
+                put_bytes(&tx, "snapshot", b"legacy")?;
+                tx.commit()?;
+                assert_eq!(load_snapshot(db)?, b"legacy");
+                let data = vec![42; SNAPSHOT_PART_BYTES * 2 + 37];
+                let tx = db.transaction()?;
+                save_snapshot(&tx, &data)?;
+                tx.commit()?;
+                assert_eq!(load_snapshot(db)?, data);
+                let tx = db.transaction()?;
+                save_snapshot(&tx, b"replacement")?;
+                tx.rollback()?;
+                assert_eq!(load_snapshot(db)?, data);
+                let tx = db.transaction()?;
+                save_snapshot(&tx, b"small")?;
+                tx.commit()?;
+                assert_eq!(load_snapshot(db)?, b"small");
+                assert!(get_bytes(db, "snapshot_part_0")?.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]

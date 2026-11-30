@@ -2,7 +2,7 @@ use crate::{
     auth,
     cluster::Engine,
     model::{self, Config},
-    store::{self, Command, CompletionReport, DeliveryResult, Work},
+    store::{self, Applied, Command, CompletionReport, DeliveryResult, Work},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -27,34 +27,30 @@ pub async fn run(engine: Engine, config: Arc<Config>, client: reqwest::Client, c
             // Commit all observed receipts and reserve replacement work in a single log entry.
             // If leadership changes, any uncommitted receipts are recovered by lease expiry.
             let answer = engine
-                .write(Command::Dispatch {
+                .apply_command(Command::Dispatch {
                     outcomes: std::mem::take(&mut outcomes),
                     time: model::now(),
                     limit: capacity,
                     per_destination,
                 })
                 .await;
-            if answer.status == 200 {
-                match serde_json::from_value::<Vec<Work>>(answer.body) {
-                    Ok(work) if !work.is_empty() => {
-                        for job in work {
-                            let client = client.clone();
-                            let config = config.clone();
-                            workers.spawn(async move {
-                                let result = send(&client, &config, &job).await;
-                                CompletionReport {
-                                    id: job.id,
-                                    attempt: job.attempt,
-                                    time: model::now(),
-                                    result,
-                                }
-                            });
+            if let Applied::Dispatch(work) = answer
+                && !work.is_empty()
+            {
+                for job in work {
+                    let client = client.clone();
+                    let config = config.clone();
+                    workers.spawn(async move {
+                        let result = send(&client, &config, &job).await;
+                        CompletionReport {
+                            id: job.id,
+                            attempt: job.attempt,
+                            time: model::now(),
+                            result,
                         }
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("Invalid delivery claim response: {error}"),
+                    });
                 }
+                continue;
             }
         } else if !engine.may_dispatch() {
             outcomes.clear();

@@ -1,6 +1,6 @@
 use crate::{
     raft_storage::{Raft, Storage, TypeConfig},
-    store::{self, Answer, Command, Database},
+    store::{self, Answer, Applied, Command, Database},
 };
 use anyhow::{Result, ensure};
 use axum::{
@@ -36,21 +36,34 @@ pub struct Engine {
 
 impl Engine {
     pub async fn write(&self, command: Command) -> Answer {
-        let publishing = matches!(command, Command::Publish { .. });
-        let answer = if let Some(c) = &self.cluster {
+        let answer = match (&self.cluster, command) {
+            (Some(c), Command::Publish(batch)) => {
+                tokio::time::timeout(Duration::from_secs(4), c.publisher.submit(&c.raft, batch))
+                    .await
+                    .unwrap_or_else(|_| Answer::unavailable())
+            }
+            (_, command) => self.apply_command(command).await.into_answer(),
+        };
+        if answer.delivery_ready {
+            self.delivery_ready.notify_one();
+        }
+        answer
+    }
+
+    pub async fn apply_command(&self, command: Command) -> Applied {
+        if let Some(c) = &self.cluster {
             match tokio::time::timeout(Duration::from_secs(4), c.raft.client_write(command)).await {
                 Ok(Ok(reply)) => reply.data,
                 Ok(Err(e)) => {
                     if matches!(&e, RaftError::Fatal(_)) {
                         eprintln!("Raft write failed: {e}");
                     }
-                    Answer::unavailable()
+                    Applied::Api(Answer::unavailable())
                 }
-                Err(_) => Answer::unavailable(),
+                Err(_) => Applied::Api(Answer::unavailable()),
             }
         } else {
-            match self
-                .db
+            self.db
                 .run(move |conn| {
                     let tx = conn.transaction()?;
                     let result = store::apply(&tx, command)?;
@@ -58,18 +71,11 @@ impl Engine {
                     Ok(result)
                 })
                 .await
-            {
-                Ok(answer) => answer,
-                Err(e) => {
+                .unwrap_or_else(|e| {
                     eprintln!("SQLite write failed: {e:#}");
-                    Answer::unavailable()
-                }
-            }
-        };
-        if publishing && answer.status == 200 {
-            self.delivery_ready.notify_one();
+                    Applied::Api(Answer::unavailable())
+                })
         }
-        answer
     }
 
     pub async fn ready(&self) -> bool {
@@ -100,6 +106,7 @@ impl Engine {
 pub struct Cluster {
     pub id: u64,
     pub raft: Raft,
+    publisher: crate::publish::Publisher,
     token: Arc<str>,
     membership_change: Arc<tokio::sync::Mutex<()>>,
 }
@@ -109,6 +116,7 @@ impl Cluster {
         node_id: u64,
         token: String,
         db: Database,
+        path: &std::path::Path,
         snapshot_interval: u64,
     ) -> Result<Self> {
         ensure!(node_id > 0, "cluster node ID must be positive");
@@ -123,8 +131,8 @@ impl Cluster {
             election_timeout_min: 650,
             election_timeout_max: 1300,
             install_snapshot_timeout: 15_000,
-            // External request bodies are limited to 8 MiB before normalization.
-            max_payload_entries: 3,
+            // The log reader also caps RPCs by bytes and permits an oversized entry on its own.
+            max_payload_entries: 64,
             replication_lag_threshold: 0,
             snapshot_max_chunk_size: 128 * 1024,
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_interval),
@@ -139,10 +147,11 @@ impl Cluster {
                 .build()?,
             token: token.clone(),
         };
-        let store = Storage(db);
+        let store = Storage::new(db, path)?;
         let raft = Raft::new(node_id, Arc::new(config), network, store.clone(), store).await?;
         Ok(Self {
             id: node_id,
+            publisher: crate::publish::Publisher::new(raft.clone()),
             raft,
             token,
             membership_change: Arc::new(tokio::sync::Mutex::new(())),

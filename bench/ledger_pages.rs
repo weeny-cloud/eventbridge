@@ -46,10 +46,41 @@ fn replay_pages() -> Result<()> {
             [serde_json::to_vec(&entry["log_id"])?],
         )?;
         let kind = if let Some(raw) = entry["payload"].get_mut("Normal") {
-            let cmd: Command = serde_json::from_value(raw.take())?;
-            let kind = format!("{cmd:?}");
-            let answer = apply(&tx, cmd)?;
-            ensure!(answer.status == 200, "unexpected fixture command response");
+            let kind = raw
+                .as_object()
+                .and_then(|m| m.keys().next())
+                .ok_or_else(|| anyhow::anyhow!("missing command kind"))?
+                .clone();
+            // Use the native command when available. Only the old layout needs
+            // to expand a group, retaining the original transaction boundary.
+            let commands = match serde_json::from_value::<Command>(raw.clone()) {
+                Ok(command) => vec![command],
+                Err(_) if kind == "PublishGroup" => {
+                    let batches = raw["PublishGroup"]
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("invalid publish group"))?;
+                    ensure!(!batches.is_empty(), "empty publish group");
+                    batches
+                        .iter()
+                        .map(|batch| serde_json::from_value(json!({"Publish":batch})))
+                        .collect::<serde_json::Result<_>>()?
+                }
+                Err(err) => return Err(err.into()),
+            };
+            for cmd in commands {
+                let reply = serde_json::to_value(apply(&tx, cmd)?)?;
+                let ok = if let Some(answers) = reply.get("Group").and_then(Value::as_array) {
+                    answers.iter().all(|answer| answer["status"] == 200)
+                } else if reply.get("Dispatch").is_some_and(Value::is_array) {
+                    true
+                } else {
+                    reply
+                        .get("status")
+                        .or_else(|| reply.pointer("/Api/status"))
+                        .is_some_and(|status| status == 200)
+                };
+                ensure!(ok, "unexpected fixture command response for {kind}");
+            }
             kind
         } else {
             "Raft metadata".into()

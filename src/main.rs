@@ -5,10 +5,12 @@ mod cluster;
 mod delivery;
 mod model;
 mod pattern;
+mod publish;
 mod raft_storage;
 mod store;
 
 use anyhow::{Context, Result, ensure};
+use axum::serve::ListenerExt;
 use clap::{Parser, Subcommand};
 use cluster::{Cluster, Engine};
 use fs2::FileExt;
@@ -102,6 +104,12 @@ fn check_identity(path: &Path, id: Option<u64>, config: &model::Config) -> Resul
     Ok(())
 }
 
+fn set_nodelay(stream: &mut tokio::net::TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        eprintln!("TCP_NODELAY failed: {err}");
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
@@ -131,7 +139,16 @@ async fn main() -> Result<()> {
             check_identity(&data_dir, node_id, &config)?;
             let _checkpoint = db.start_checkpoints(&data_dir.join(DB_FILE))?;
             let cluster = if let (Some(id), Some(token)) = (node_id, cluster_token) {
-                Some(Cluster::open(id, token, db.clone(), snapshot_interval).await?)
+                Some(
+                    Cluster::open(
+                        id,
+                        token,
+                        db.clone(),
+                        &data_dir.join(DB_FILE),
+                        snapshot_interval,
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -160,10 +177,10 @@ async fn main() -> Result<()> {
                 client,
                 delivery_concurrency.into(),
             ));
-            let public =
-                axum::serve(public, api::router(engine, config)).with_graceful_shutdown(shutdown());
+            let public = axum::serve(public.tap_io(set_nodelay), api::router(engine, config))
+                .with_graceful_shutdown(shutdown());
             if let (Some(listener), Some(cluster)) = (internal, cluster) {
-                let private = axum::serve(listener, cluster.router());
+                let private = axum::serve(listener.tap_io(set_nodelay), cluster.router());
                 tokio::select! { result = public => result?, result = private => result? }
             } else {
                 public.await?;

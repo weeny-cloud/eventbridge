@@ -24,7 +24,7 @@ from nats.js.api import AckPolicy, ConsumerConfig, StorageType, StreamConfig
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 
 from contract import publish
-from fixture import (ACCOUNT, REGION, Node, Process, Queue, Receiver, eventual, free_port, history,
+from fixture import (ACCOUNT, REGION, Node, Process, Queue, Receiver, distinct_port, eventual, history,
                      https_arn, initialize, leader, settings)
 from jetstream_adapter import SOURCE, STREAM, SUBJECT
 from recovery import setup_rule
@@ -38,14 +38,7 @@ class NatsNode(Process):
         self.name = name
         self.log = self.path / "nats.log"
 
-        def port():
-            candidate = free_port()
-            while candidate in used_ports:
-                candidate = free_port()
-            used_ports.add(candidate)
-            return candidate
-
-        self.port, self.route = port(), port()
+        self.port, self.route = distinct_port(used_ports), distinct_port(used_ports)
         self.endpoint = f"nats://127.0.0.1:{self.port}"
 
     def start(self, nodes):
@@ -156,8 +149,9 @@ class Weeny:
     def __init__(self, args, fixture, service, destination, stack):
         path = fixture / "config.json"
         path.write_text(json.dumps(settings(service, destination)))
+        used_ports = {service.port, destination.port}
         self.members = [Node(args.eventbridge, fixture, path, f"weeny-{n}", n, snapshot_interval=20_000,
-                             delivery_concurrency=args.per_destination * 2) for n in range(1, 4)]
+                             delivery_concurrency=args.per_destination * 2, used_ports=used_ports) for n in range(1, 4)]
         for member in self.members:
             stack.callback(member.kill)
             member.start()
@@ -368,10 +362,10 @@ async def trial(args, fixture):
             queue = receiver = None
         else:
             queue = Queue(args.queue, fixture)
-            receiver = Receiver(fixture, backlog=args.receiver_backlog, keep_alive=args.https_keep_alive)
             stack.callback(queue.kill)
-            stack.callback(receiver.stop)
             queue.start()
+            receiver = Receiver(fixture, backlog=args.receiver_backlog, keep_alive=args.https_keep_alive)
+            stack.callback(receiver.stop)
             queue_url, _ = queue.create("receipts")
         if args.backend == "weeny":
             broker = Weeny(args, fixture, queue, receiver, stack)

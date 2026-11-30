@@ -467,7 +467,10 @@ fn parse_operation(
                 .into_iter()
                 .map(|entry| entry.map(|(event, _)| event))
                 .collect();
-            Ok(Operation::Write(Command::Publish { time, entries }))
+            Ok(Operation::Write(Command::Publish(store::PublishBatch {
+                time,
+                entries,
+            })))
         }
         "CreateEventBus" => {
             let input: CreateBus = parse(body)?;
@@ -755,6 +758,8 @@ fn publish_entry(
         "id":id,"version":"0","account":config.account_id,"region":config.region,"time":event_time,
         "source":input.source,"detail-type":input.detail_type,"resources":input.resources,"detail":detail
     });
+    let event =
+        serde_json::value::to_raw_value(&event).map_err(|_| invalid("Could not encode event"))?;
     Ok((PublishEvent { id, bus, event }, size))
 }
 

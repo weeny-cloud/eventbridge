@@ -38,6 +38,14 @@ def free_port(host="127.0.0.1"):
         return sock.getsockname()[1]
 
 
+def distinct_port(used):
+    port = free_port()
+    while port in used:
+        port = free_port()
+    used.add(port)
+    return port
+
+
 def url(port):
     return f"http://127.0.0.1:{port}"
 
@@ -251,10 +259,9 @@ def settings(queue, receiver=None):
 
 
 class Node(Process):
-    def __init__(self, binary, directory, config, name, node_id=None, snapshot_interval=12, delivery_concurrency=12):
-        port, cluster_port = free_port(), free_port()
-        while port == cluster_port:
-            cluster_port = free_port()
+    def __init__(self, binary, directory, config, name, node_id=None, snapshot_interval=12, delivery_concurrency=12, used_ports=None):
+        used_ports = set() if used_ports is None else used_ports
+        port, cluster_port = distinct_port(used_ports), distinct_port(used_ports)
         self.endpoint, self.cluster_url = url(port), url(cluster_port)
         self.binary, self.config = str(binary), config
         self.data = directory / name

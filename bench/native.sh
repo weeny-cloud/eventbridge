@@ -15,7 +15,12 @@ if [[ ${1:-} != --jetstream ]]; then
     if [[ ${1:-} == --ledger ]]; then
         revision=e75fc1f605faef73b0667f0c8cfb3f0e0cdb56a5
     fi
-    git fetch --depth=1 origin "$revision"
+    if [[ ${1:-} == --publish ]]; then
+        revision=af3950bccc96218d6be1e9fd337d99fd3c0e23b7
+    fi
+    if ! git cat-file -e "$revision^{commit}" 2>/dev/null; then
+        git fetch --depth=1 origin "$revision"
+    fi
     git archive "$revision" | tar -x -C "$state/before"
     # Separate outputs prevent a cached candidate binary being mistaken for the baseline.
     cargo build --locked --release --manifest-path "$state/before/Cargo.toml"
@@ -60,16 +65,19 @@ trial() {
     esac
     case "$profile" in
         low) workload=(--events 400 --batch 1 --rate 100) ;;
+        low-extended) workload=(--events 2000 --batch 1 --rate 100) ;;
+        capacity) workload=(--events 30000 --batch 10 --rate 10000 --unmatched) ;;
         burst) workload=(--events 1500 --batch 10 --rate 1000) ;;
         ingest) workload=(--events 1500 --batch 10 --rate 1000 --unmatched) ;;
         ingest-high) workload=(--events 6000 --batch 10 --rate 5000 --unmatched) ;;
+        ingest-long) workload=(--events 30000 --batch 10 --rate 5000 --unmatched) ;;
     esac
     "$driver" bench/run.py "${broker[@]}" "${workload[@]}" --queue "$queue" \
         --fixture "$state/$name" --output "$state/results/$name.json"
     local -a destinations
     if [[ $build != native ]]; then
         destinations=(sqs https)
-    elif [[ $profile == burst ]]; then
+    elif [[ $profile == burst || $profile == low ]]; then
         destinations=(receipt reporting)
     else
         destinations=()
@@ -82,6 +90,24 @@ trial() {
             "$state/results/$name.json" > /dev/null
     done
 }
+
+if [[ ${1:-} == --publish ]]; then
+    for profile in ingest-high ingest-long burst low; do
+        for repeat in a b c d; do
+            builds=(before candidate native)
+            if [[ $repeat == b || $repeat == d ]]; then builds=(native candidate before); fi
+            for build in "${builds[@]}"; do trial "$profile" "$build" "$repeat"; done
+        done
+    done
+    for repeat in a b c d; do trial burst pipelined "$repeat"; done
+    for pair in 'before a' 'candidate a' 'candidate b' 'before b' 'candidate c' 'before c' 'before d' 'candidate d'; do
+        read -r build repeat <<< "$pair"
+        trial low-extended "$build" "$repeat"
+    done
+    for build in before candidate native; do trial capacity "$build" a; done
+    for build in native candidate before; do trial capacity "$build" b; done
+    exit
+fi
 
 if [[ ${1:-} == --jetstream ]]; then
     for build in candidate jetstream native pipelined; do trial burst "$build" a; done
