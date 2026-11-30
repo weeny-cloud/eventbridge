@@ -42,7 +42,7 @@ fn replay_pages() -> Result<()> {
         let mut entry: Value = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO raft_meta VALUES('applied',?1)",
+            "INSERT INTO raft_meta VALUES('applied',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [serde_json::to_vec(&entry["log_id"])?],
         )?;
         let kind = if let Some(raw) = entry["payload"].get_mut("Normal") {
@@ -67,11 +67,17 @@ fn replay_pages() -> Result<()> {
     ensure!(count == last + 1);
     let mut hashes = BTreeMap::new();
     for (table, columns) in SNAPSHOT_TABLES {
-        // Both the captured workload and the replay have drained, so all attempts are physical.
-        let sql = format!("SELECT {columns} FROM {table} ORDER BY {columns}");
         let hash = |db: &Connection| -> Result<String> {
+            let logical_attempts: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ledger_attempts' AND type='view')", [], |r|r.get(0))?;
+            let source_table = if *table == "attempts" && logical_attempts {
+                "ledger_attempts"
+            } else {
+                table
+            };
             let mut h = Sha256::new();
-            let mut q = db.prepare(&sql)?;
+            let mut q = db.prepare(&format!(
+                "SELECT {columns} FROM {source_table} ORDER BY {columns}"
+            ))?;
             let fields = q.column_count();
             let mut rows = q.query([])?;
             while let Some(row) = rows.next()? {

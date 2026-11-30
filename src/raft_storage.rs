@@ -302,7 +302,7 @@ impl RaftSnapshotBuilder<TypeConfig> for Storage {
                     .collect::<Vec<_>>()
                     .join(",");
                 let source = if *table == "attempts" {
-                    "attempt_history"
+                    "ledger_attempts"
                 } else {
                     table
                 };

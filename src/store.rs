@@ -69,7 +69,7 @@ pub const SNAPSHOT_TABLES: &[(&str, &str)] = &[
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_schema(path, &format!("{SCHEMA} {}", attempt_view()))
+        Self::open_with_schema(path, &format!("{SCHEMA} {}", attempt_views()))
     }
 
     pub fn open_with_schema(path: &Path, schema: &str) -> Result<Self> {
@@ -161,7 +161,7 @@ impl Database {
                 [tmp.to_str().context("invalid output path")?],
             )?;
             let backup = Connection::open(&tmp)?;
-            backup.execute_batch("INSERT OR IGNORE INTO attempts SELECT * FROM attempt_history WHERE outcome='in_flight';")?;
+            backup.execute_batch("INSERT INTO attempts SELECT * FROM implicit_attempts;")?;
             backup.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA secure_delete=ON; DELETE FROM raft_log; DELETE FROM raft_meta; VACUUM;")?;
             drop(backup);
             std::fs::File::open(&tmp)?.sync_all()?;
@@ -511,13 +511,17 @@ impl Delivery {
     }
 }
 
-fn attempt_view() -> String {
+fn attempt_views() -> String {
     format!(
-        "CREATE VIEW IF NOT EXISTS attempt_history AS
+        "CREATE VIEW IF NOT EXISTS implicit_attempts(id,number,phase,started,finished,outcome,error) AS
+        SELECT d.id,d.attempts,d.phase,d.available-{SEND_LEASE_MS},
+               CASE WHEN d.lease=0 THEN max(d.finished,d.available-{SEND_LEASE_MS}) END,
+               CASE WHEN d.lease=1 THEN 'in_flight' ELSE 'accepted' END,NULL
+        FROM deliveries d WHERE ((d.lease=1 AND d.outcome IS NULL) OR d.outcome IN ('delivered','dead_lettered'))
+        AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.id=d.id AND a.number=d.attempts);
+        CREATE VIEW IF NOT EXISTS ledger_attempts AS
         SELECT id,number,phase,started,finished,outcome,error FROM attempts
-        UNION ALL SELECT d.id,d.attempts,d.phase,d.available-{SEND_LEASE_MS},NULL,'in_flight',NULL
-        FROM deliveries d WHERE d.lease=1 AND d.outcome IS NULL
-        AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.id=d.id AND a.number=d.attempts)"
+        UNION ALL SELECT * FROM implicit_attempts;"
     )
 }
 
@@ -696,22 +700,34 @@ fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
                 "UPDATE deliveries SET lease=0,
             outcome=CASE phase WHEN 0 THEN 'delivered' ELSE 'dead_lettered' END,
             finished=max(?1,accepted), error=CASE phase WHEN 0 THEN error ELSE target_error END,
-            message_id=?2 WHERE id=?3 AND outcome IS NULL AND lease=1 AND attempts=?4 RETURNING phase,available",
+            message_id=?2 WHERE id=?3 AND outcome IS NULL AND lease=1 AND attempts=?4 RETURNING phase,available,accepted",
             )?
-            .query_row(params![report.time,message_id,report.id,report.attempt], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((phase, available)) = updated {
-            record_attempt(
-                tx,
-                &report.id,
-                report.attempt,
-                phase,
-                available,
-                AttemptEnd {
-                    time: report.time,
-                    outcome: "accepted",
-                    error: None,
-                },
-            )?;
+            .query_row(params![report.time,message_id,report.id,report.attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get::<_,i64>(2)?))).optional()?;
+        if let Some((phase, available, accepted)) = updated {
+            // A terminal success normally provides every field of its final attempt.
+            // A backward clock step can clamp delivery.finished to a later value than
+            // attempt.finished. Keep an explicit row when the two cannot be reconstructed.
+            if report.time < accepted && available - SEND_LEASE_MS < accepted {
+                record_attempt(
+                    tx,
+                    &report.id,
+                    report.attempt,
+                    phase,
+                    available,
+                    AttemptEnd {
+                        time: report.time,
+                        outcome: "accepted",
+                        error: None,
+                    },
+                )?;
+            } else {
+                // A portable restore or an older binary may have opened a physical row.
+                tx.prepare_cached(
+                    "UPDATE attempts SET finished=max(started,?1),outcome='accepted',error=NULL
+                    WHERE id=?2 AND number=?3 AND outcome='in_flight'",
+                )?
+                .execute(params![report.time, report.id, report.attempt])?;
+            }
         }
         return Ok(());
     }
@@ -830,7 +846,7 @@ pub fn history(
     };
     let mut items = Vec::new();
     let mut cursor = None;
-    let mut attempts = db.prepare_cached("SELECT number,phase,started,finished,outcome,error FROM attempt_history WHERE id=?1 ORDER BY number")?;
+    let mut attempts = db.prepare_cached("SELECT number,phase,started,finished,outcome,error FROM ledger_attempts WHERE id=?1 ORDER BY number")?;
     while let Some(r) = rows.next()? {
         if items.len() == limit {
             let last: &Value = items.last().expect("positive history page size");
@@ -983,7 +999,7 @@ mod tests {
             let mut conn = store.0.lock().unwrap();
             let tx = conn.transaction()?;
             assert_eq!(
-                tx.query_row("SELECT count(*) FROM attempt_history", [], |r| r
+                tx.query_row("SELECT count(*) FROM ledger_attempts", [], |r| r
                     .get::<_, i64>(0))?,
                 1
             );
@@ -998,10 +1014,11 @@ mod tests {
                     },
                 },
             )?;
-            let row: (i64, i64, String) =
-                tx.query_row("SELECT started,finished,outcome FROM attempts", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?;
+            let row: (i64, i64, String) = tx.query_row(
+                "SELECT started,finished,outcome FROM ledger_attempts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             assert_eq!(row, (110, 120, "accepted".into()));
             tx.commit()?;
         }
@@ -1019,9 +1036,66 @@ mod tests {
     }
 
     #[test]
+    fn terminal_success_is_portable_including_backward_clock_steps() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("ledger-terminal-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let db = Database::open(&dir.join("state.sqlite"))?;
+        {
+            let mut conn = db.0.lock().unwrap();
+            let tx = conn.transaction()?;
+            for (accepted, finished, explicit) in [(100, 120, 0), (200, 115, 1)] {
+                let id = pending(&tx, "healthy", 100);
+                claim(&tx, 110, 1, 1)?;
+                // A retry can be ready before its original acceptance timestamp after a clock step.
+                tx.execute(
+                    "UPDATE deliveries SET accepted=?1 WHERE id=?2",
+                    params![accepted, id],
+                )?;
+                complete(
+                    &tx,
+                    CompletionReport {
+                        id: id.clone(),
+                        attempt: 1,
+                        time: finished,
+                        result: DeliveryResult::Accepted {
+                            message_id: "receipt".into(),
+                        },
+                    },
+                )?;
+                assert_eq!(
+                    tx.query_row("SELECT count(*) FROM attempts WHERE id=?1", [&id], |r| r
+                        .get::<_, i64>(0))?,
+                    explicit
+                );
+                let times: (i64, i64) = tx.query_row(
+                    "SELECT started,finished FROM ledger_attempts WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(times, (110, finished));
+            }
+            tx.commit()?;
+        }
+        let backup = dir.join("portable.sqlite");
+        db.backup(&backup)?;
+        assert_eq!(
+            Connection::open(&backup)?.query_row(
+                "SELECT count(*) FROM attempts WHERE outcome='accepted'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn elapsed_age_and_a_saturated_destination_do_not_block_other_work() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(&attempt_views()).unwrap();
         let tx = db.transaction().unwrap();
         let failing = pending(&tx, "failing", 100);
         pending(&tx, "failing", 101);
@@ -1048,6 +1122,7 @@ mod tests {
     fn indexed_claim_matches_fair_order_with_ties_and_occupied_slots() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(&attempt_views()).unwrap();
         let tx = db.transaction().unwrap();
         for n in 0..80 {
             pending(&tx, &format!("dest-{}", n % 7), 100 + n % 3);
@@ -1078,6 +1153,7 @@ mod tests {
     fn stale_or_repeated_success_cannot_acknowledge_another_attempt() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(&attempt_views()).unwrap();
         let tx = db.transaction().unwrap();
         let id = pending(&tx, "healthy", 10);
         let first = claim(&tx, 10, 1, 1).unwrap().pop().unwrap();
@@ -1101,7 +1177,7 @@ mod tests {
             .unwrap();
         }
         let row: (String, String, String) = tx.query_row("SELECT d.message_id, a.outcome, b.outcome FROM deliveries d
-            JOIN attempts a ON a.id=d.id AND a.number=1 JOIN attempts b ON b.id=d.id AND b.number=2 WHERE d.id=?1",
+            JOIN ledger_attempts a ON a.id=d.id AND a.number=1 JOIN ledger_attempts b ON b.id=d.id AND b.number=2 WHERE d.id=?1",
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!(
             row,
@@ -1113,6 +1189,7 @@ mod tests {
     fn exhausted_retry_moves_to_dlq_with_the_original_delivery_id() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(&attempt_views()).unwrap();
         let tx = db.transaction().unwrap();
         let id = pending(&tx, "failing", 100);
         for time in [100, 2_000] {
