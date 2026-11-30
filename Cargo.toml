@@ -1,0 +1,32 @@
+[package]
+name = "weeny-eventbridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Durable AWS EventBridge Rules compatible event bus for Linux"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+fs2 = "0.4"
+hex = "0.4"
+hmac = "0.12"
+ipnet = "2"
+libc = "0.2"
+openraft = { version = "0.9.26", features = ["serde", "storage-v2"] }
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+sha2 = "0.10"
+subtle = "2"
+url = { version = "2", features = ["serde"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+[profile.release]
+lto = "thin"
+strip = true

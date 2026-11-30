@@ -1,0 +1,28 @@
+{
+  "account_id": "000000000000",
+  "region": "us-east-1",
+  "principals": {
+    "invoice-local": {
+      "secret_key": "replace-with-a-random-eventbridge-secret",
+      "targets": [
+        "arn:aws:sqs:us-east-1:000000000000:invoice-receipts",
+        "arn:weeny:events:us-east-1:000000000000:https/reporting"
+      ]
+    }
+  },
+  "queues": {
+    "arn:aws:sqs:us-east-1:000000000000:invoice-receipts": {
+      "url": "http://127.0.0.1:9324/000000000000/invoice-receipts",
+      "credentials": {
+        "access_key": "queue-local",
+        "secret_key": "replace-with-a-random-queue-secret"
+      }
+    }
+  },
+  "https_targets": {
+    "arn:weeny:events:us-east-1:000000000000:https/reporting": {
+      "url": "https://reporting.example.com/invoices",
+      "bearer_token": "replace-with-the-reporting-app-token"
+    }
+  }
+}
