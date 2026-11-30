@@ -21,7 +21,7 @@ target/release/weeny-eventbridge serve --config config.json --data-dir ./eventbr
 
 The local ARM64 Linux fixture passed the AWS CLI and boto3 with Weeny Queue, including Standard and FIFO sends. Three voter processes on the same Linux host recovered all ten acknowledged events through a leader kill and a destination outage. A separate crash after the HTTPS receiver persisted the send produced two acceptances with the same delivery ID. The ledger recorded an unknown first attempt and an accepted retry. The fixture also verified majority-loss refusal, voter replacement, and logical backup restore into a fresh cluster.
 
-With a 1,500-event burst offered at 1,000/s on the same ARM64 Linux host, Weeny completed **277–285 events/s** including drain and peaked at **53.5 MiB**. Three-node disk-backed JetStream plus its adapter completed **420–430 events/s** and peaked at **178–180 MiB**. All acknowledged matching events reached both destinations in the paired healthy and leader-kill trials. [Benchmark results and raw traces](bench/results/README.md) · [Method and qualification status](docs/benchmarks.md)
+The current Linux benchmark measures both the signed SQS and HTTPS routes and JetStream's direct NATS path. Weeny drained the shared SQS and HTTPS workload faster on the tested runners. Native JetStream kept up with the 1,000 events/s mixed burst to two NATS consumers and had lower publish p99 at 5,000 events/s without consumers. [Current comparison and raw traces](bench/results/jetstream-native.md) · [Earlier host-backed results](bench/results/README.md) · [Method and qualification status](docs/benchmarks.md)
 
 ## License
 

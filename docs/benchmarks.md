@@ -65,3 +65,5 @@ For the emulator fixtures, pass the extracted Linux executable of each pinned im
 [JetStream source comparison, optimized implementation, native and host-backed measurements](../bench/results/performance-pass.md)
 
 [Ledger write amplification, native publish latency and cross-version recovery](../bench/results/ledger-write-pass.md)
+
+[Direct JetStream consumers, adapter scheduling, and publish-only saturation](../bench/results/jetstream-native.md)
