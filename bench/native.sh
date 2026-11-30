@@ -49,7 +49,7 @@ fi
 } > "$state/results/environment.txt"
 
 trial() {
-    local profile="$1" build="$2" repetition="$3" name="$1-$2-$3"
+    local profile="$1" build="$2" name="$1-$2-$3"
     local -a broker workload
     case "$build" in
         before) broker=(weeny --eventbridge "$before") ;;

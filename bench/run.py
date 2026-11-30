@@ -31,15 +31,21 @@ from recovery import setup_rule
 
 
 class NatsNode(Process):
-    def __init__(self, binary, path, name):
+    def __init__(self, binary, path, name, used_ports):
         self.binary = binary
         self.path = path / name
         self.path.mkdir()
         self.name = name
-        self.port = free_port()
-        self.route = free_port()
-        while self.port == self.route:
-            self.route = free_port()
+        self.log = self.path / "nats.log"
+
+        def port():
+            candidate = free_port()
+            while candidate in used_ports:
+                candidate = free_port()
+            used_ports.add(candidate)
+            return candidate
+
+        self.port, self.route = port(), port()
         self.endpoint = f"nats://127.0.0.1:{self.port}"
 
     def start(self, nodes):
@@ -51,7 +57,7 @@ listen: 127.0.0.1:{self.port}
 jetstream {{ store_dir: "{self.path}/store", sync_interval: always }}
 cluster {{ name: invoice, listen: 127.0.0.1:{self.route}, routes: [{routes}] }}
 """)
-        self.launch([self.binary, "-c", config], self.path / "nats.log")
+        self.launch([self.binary, "-c", config], self.log)
 
 
 class CpuMemory:
@@ -209,7 +215,8 @@ class NativeConsumer:
 class JetStream:
 
     def __init__(self, args, path, queue, destination, stack):
-        self.members = [NatsNode(args.nats_server, path, f"nats-{n}") for n in range(1, 4)]
+        used_ports = {queue.port, destination.port} if queue else set()
+        self.members = [NatsNode(args.nats_server, path, f"nats-{n}", used_ports) for n in range(1, 4)]
         for node in self.members:
             stack.callback(node.kill)
             node.start(self.members)
@@ -235,8 +242,10 @@ class JetStream:
                 self.adapter_args.append("--pipeline")
 
     async def start(self):
-        def listening(port):
-            with socket.create_connection(("127.0.0.1", port), timeout=.2):
+        def listening(node):
+            if node.process.poll() is not None:
+                raise RuntimeError(f"{node.name} exited during startup:\n{node.log.read_text()}")
+            with socket.create_connection(("127.0.0.1", node.port), timeout=.2):
                 return True
 
         async def connection_error(error):
@@ -244,7 +253,10 @@ class JetStream:
                 print(error, file=log)
 
         for node in self.members:
-            await asyncio.to_thread(eventual, lambda: listening(node.port), 10)
+            try:
+                await asyncio.to_thread(eventual, lambda: listening(node), 10)
+            except AssertionError as error:
+                raise RuntimeError(f"{node.name} failed to listen:\n{node.log.read_text()}") from error
         self.nc = await nats.connect(self.servers, connect_timeout=1, reconnect_time_wait=.2,
                                      max_reconnect_attempts=-1, error_cb=connection_error)
         self.js = self.nc.jetstream(timeout=2)
