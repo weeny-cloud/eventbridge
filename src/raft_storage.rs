@@ -301,7 +301,12 @@ impl RaftSnapshotBuilder<TypeConfig> for Storage {
                     .map(|column| format!("CAST({column} AS TEXT)"))
                     .collect::<Vec<_>>()
                     .join(",");
-                let mut stmt = tx.prepare(&format!("SELECT {cast} FROM {table}"))?;
+                let source = if *table == "attempts" {
+                    "attempt_history"
+                } else {
+                    table
+                };
+                let mut stmt = tx.prepare(&format!("SELECT {cast} FROM {source}"))?;
                 let count = stmt.column_count();
                 let rows = stmt
                     .query_map([], |row| {

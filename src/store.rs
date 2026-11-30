@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     attempts INTEGER NOT NULL DEFAULT 0, phase_attempts INTEGER NOT NULL DEFAULT 0, lease INTEGER NOT NULL DEFAULT 0,
     dlq_deadline INTEGER, outcome TEXT, finished INTEGER, error TEXT, message_id TEXT, target_error TEXT, retry_condition TEXT
 );
-CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(available,id) WHERE outcome IS NULL;
+DROP INDEX IF EXISTS deliveries_due;
 CREATE INDEX IF NOT EXISTS deliveries_active ON deliveries(destination,available) WHERE outcome IS NULL AND lease=1;
 CREATE INDEX IF NOT EXISTS deliveries_destination_due ON deliveries(destination,available,id) WHERE outcome IS NULL;
 CREATE INDEX IF NOT EXISTS deliveries_by_event ON deliveries(event_id,id);
@@ -69,7 +69,7 @@ pub const SNAPSHOT_TABLES: &[(&str, &str)] = &[
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_schema(path, SCHEMA)
+        Self::open_with_schema(path, &format!("{SCHEMA} {}", attempt_view()))
     }
 
     pub fn open_with_schema(path: &Path, schema: &str) -> Result<Self> {
@@ -161,6 +161,7 @@ impl Database {
                 [tmp.to_str().context("invalid output path")?],
             )?;
             let backup = Connection::open(&tmp)?;
+            backup.execute_batch("INSERT OR IGNORE INTO attempts SELECT * FROM attempt_history WHERE outcome='in_flight';")?;
             backup.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA secure_delete=ON; DELETE FROM raft_log; DELETE FROM raft_meta; VACUUM;")?;
             drop(backup);
             std::fs::File::open(&tmp)?.sync_all()?;
@@ -477,9 +478,10 @@ struct Delivery {
     error: Option<String>,
     target_error: Option<String>,
     retry_condition: Option<String>,
+    available: i64,
 }
 
-const DELIVERY_COLUMNS: &str = "id,event_id,rule_arn,accepted,target,phase,attempts,phase_attempts,lease,dlq_deadline,error,target_error,retry_condition";
+const DELIVERY_COLUMNS: &str = "id,event_id,rule_arn,accepted,target,phase,attempts,phase_attempts,lease,dlq_deadline,error,target_error,retry_condition,available";
 const SEND_LEASE_MS: i64 = 15_000;
 const MAX_DLQ_ATTEMPTS: u32 = 12;
 
@@ -509,6 +511,16 @@ impl Delivery {
     }
 }
 
+fn attempt_view() -> String {
+    format!(
+        "CREATE VIEW IF NOT EXISTS attempt_history AS
+        SELECT id,number,phase,started,finished,outcome,error FROM attempts
+        UNION ALL SELECT d.id,d.attempts,d.phase,d.available-{SEND_LEASE_MS},NULL,'in_flight',NULL
+        FROM deliveries d WHERE d.lease=1 AND d.outcome IS NULL
+        AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.id=d.id AND a.number=d.attempts)"
+    )
+}
+
 fn read_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     let target: String = r.get(4)?;
     Ok(Delivery {
@@ -527,6 +539,7 @@ fn read_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
         error: r.get(10)?,
         target_error: r.get(11)?,
         retry_condition: r.get(12)?,
+        available: r.get(13)?,
     })
 }
 
@@ -587,8 +600,18 @@ fn claim(
         let mut run = load.query_row([id], read_delivery)?;
         if run.lease {
             let reason = "Previous attempt lost its lease; destination acceptance is unknown";
-            tx.prepare_cached("UPDATE attempts SET finished=?1,outcome='unknown',error=?2 WHERE id=?3 AND number=?4")?.execute(
-                params![time,reason,run.id,run.attempts])?;
+            record_attempt(
+                tx,
+                &run.id,
+                run.attempts,
+                run.phase,
+                run.available,
+                AttemptEnd {
+                    time,
+                    outcome: "unknown",
+                    error: Some(reason),
+                },
+            )?;
             run.error = Some(reason.into());
         }
         if time >= run.deadline() || run.phase_attempts >= run.max_attempts() {
@@ -609,8 +632,6 @@ fn claim(
         }
         let attempt = run.attempts + 1;
         let phase_attempt = run.phase_attempts + 1;
-        tx.prepare_cached("INSERT INTO attempts VALUES(?1,?2,?3,?4,NULL,'in_flight',NULL)")?
-            .execute(params![run.id, attempt, run.phase, time])?;
         tx.prepare_cached("UPDATE deliveries SET available=?1,attempts=?2,phase_attempts=?3,lease=1,error=?4 WHERE id=?5")?.execute(
             params![time+SEND_LEASE_MS,attempt,phase_attempt,run.error,run.id])?;
         let deadline = run.deadline().min(time + SEND_LEASE_MS - 1000);
@@ -634,6 +655,40 @@ fn claim(
     Ok(work)
 }
 
+struct AttemptEnd<'a> {
+    time: i64,
+    outcome: &'a str,
+    error: Option<&'a str>,
+}
+
+// The durable lease already records the open attempt. Append history once when it ends.
+// Older stores and portable snapshots may have a physical in-flight row to finish.
+fn record_attempt(
+    tx: &Transaction<'_>,
+    id: &str,
+    number: u32,
+    phase: u32,
+    lease_until: i64,
+    end: AttemptEnd<'_>,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO attempts(id,number,phase,started,finished,outcome,error)
+        VALUES(?1,?2,?3,?4,max(?4,?5),?6,?7)
+        ON CONFLICT(id,number) DO UPDATE SET finished=max(attempts.started,?5),
+            outcome=excluded.outcome,error=excluded.error",
+    )?
+    .execute(params![
+        id,
+        number,
+        phase,
+        lease_until - SEND_LEASE_MS,
+        end.time,
+        end.outcome,
+        end.error
+    ])?;
+    Ok(())
+}
+
 fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
     if let DeliveryResult::Accepted { message_id } = &report.result {
         let updated = tx
@@ -641,12 +696,22 @@ fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
                 "UPDATE deliveries SET lease=0,
             outcome=CASE phase WHEN 0 THEN 'delivered' ELSE 'dead_lettered' END,
             finished=max(?1,accepted), error=CASE phase WHEN 0 THEN error ELSE target_error END,
-            message_id=?2 WHERE id=?3 AND outcome IS NULL AND lease=1 AND attempts=?4",
+            message_id=?2 WHERE id=?3 AND outcome IS NULL AND lease=1 AND attempts=?4 RETURNING phase,available",
             )?
-            .execute(params![report.time, message_id, report.id, report.attempt])?;
-        if updated != 0 {
-            tx.prepare_cached("UPDATE attempts SET finished=max(?1,started),outcome='accepted',error=NULL WHERE id=?2 AND number=?3")?
-                .execute(params![report.time,report.id,report.attempt])?;
+            .query_row(params![report.time,message_id,report.id,report.attempt], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((phase, available)) = updated {
+            record_attempt(
+                tx,
+                &report.id,
+                report.attempt,
+                phase,
+                available,
+                AttemptEnd {
+                    time: report.time,
+                    outcome: "accepted",
+                    error: None,
+                },
+            )?;
         }
         return Ok(());
     }
@@ -662,8 +727,17 @@ fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
         DeliveryResult::Reject { error } => ("rejected", Some(error.as_str())),
         DeliveryResult::Expired => ("expired", Some("Delivery deadline elapsed before send")),
     };
-    tx.prepare_cached("UPDATE attempts SET finished=max(?1,started),outcome=?2,error=?3 WHERE id=?4 AND number=?5")?.execute(
-        params![report.time, outcome, error, run.id, report.attempt],
+    record_attempt(
+        tx,
+        &run.id,
+        report.attempt,
+        run.phase,
+        run.available,
+        AttemptEnd {
+            time: report.time,
+            outcome,
+            error,
+        },
     )?;
     match &report.result {
         DeliveryResult::Accepted { .. } => unreachable!(),
@@ -756,7 +830,7 @@ pub fn history(
     };
     let mut items = Vec::new();
     let mut cursor = None;
-    let mut attempts = db.prepare_cached("SELECT number,phase,started,finished,outcome,error FROM attempts WHERE id=?1 ORDER BY number")?;
+    let mut attempts = db.prepare_cached("SELECT number,phase,started,finished,outcome,error FROM attempt_history WHERE id=?1 ORDER BY number")?;
     while let Some(r) = rows.next()? {
         if items.len() == limit {
             let last: &Value = items.last().expect("positive history page size");
@@ -829,21 +903,18 @@ pub async fn metrics(db: &Database) -> Result<String> {
     db.run(|db| {
         let accepted: i64 = db.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
         let mut stmt = db.prepare_cached(
-            "SELECT coalesce(outcome,'pending'),count(*) FROM deliveries GROUP BY outcome",
+            "SELECT coalesce(outcome,'pending'),count(*),min(available) FROM deliveries GROUP BY outcome",
         )?;
-        let outcomes = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let outcomes = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?,r.get::<_,i64>(2)?)))?;
+        let mut oldest=None;
         let mut text = format!("weeny_eventbridge_accepted_events {accepted}\n");
         for row in outcomes {
-            let (outcome, count) = row?;
+            let (outcome, count, available) = row?;
+            if outcome=="pending" {oldest=Some(available);}
             text.push_str(&format!(
                 "weeny_eventbridge_deliveries{{outcome=\"{outcome}\"}} {count}\n"
             ));
         }
-        let oldest: Option<i64> = db.query_row(
-            "SELECT min(available) FROM deliveries WHERE outcome IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
         let overdue = oldest.map_or(0, |time| (now() - time).max(0));
         text.push_str(&format!(
             "weeny_eventbridge_oldest_due_seconds {}\n",
@@ -880,6 +951,71 @@ mod tests {
         )
         .unwrap();
         id
+    }
+
+    #[test]
+    fn active_lease_history_survives_backup_and_legacy_completion() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("ledger-attempt-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let db = Database::open(&dir.join("state.sqlite"))?;
+        let id = {
+            let mut conn = db.0.lock().unwrap();
+            let tx = conn.transaction()?;
+            let id = pending(&tx, "healthy", 100);
+            claim(&tx, 110, 1, 1)?;
+            assert_eq!(
+                tx.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
+            let page = history(&tx, None, 10, i64::MAX, "")?;
+            let attempts = page.body["deliveries"][0]["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0]["started_at_ms"], 110);
+            assert_eq!(attempts[0]["outcome"], "in_flight");
+            tx.commit()?;
+            id
+        };
+        let backup = dir.join("backup.sqlite");
+        db.backup(&backup)?;
+        let restored = Database::open(&dir.join("restored.sqlite"))?;
+        restored.restore(&backup)?;
+        for store in [&db, &restored] {
+            let mut conn = store.0.lock().unwrap();
+            let tx = conn.transaction()?;
+            assert_eq!(
+                tx.query_row("SELECT count(*) FROM attempt_history", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            complete(
+                &tx,
+                CompletionReport {
+                    id: id.clone(),
+                    attempt: 1,
+                    time: 120,
+                    result: DeliveryResult::Accepted {
+                        message_id: "receipt".into(),
+                    },
+                },
+            )?;
+            let row: (i64, i64, String) =
+                tx.query_row("SELECT started,finished,outcome FROM attempts", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            assert_eq!(row, (110, 120, "accepted".into()));
+            tx.commit()?;
+        }
+        assert_eq!(
+            Connection::open(&backup)?.query_row(
+                "SELECT count(*) FROM attempts WHERE outcome='in_flight'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        drop((db, restored));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -1010,3 +1146,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../bench/ledger_pages.rs"]
+mod ledger_pages;

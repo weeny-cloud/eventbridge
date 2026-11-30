@@ -750,7 +750,7 @@ fn publish_entry(
         + input.detail.len()
         + input.resources.iter().map(String::len).sum::<usize>()
         + if input.time.is_some() { 14 } else { 0 };
-    let id = Uuid::new_v4().to_string();
+    let id = Uuid::now_v7().to_string();
     let event = json!({
         "id":id,"version":"0","account":config.account_id,"region":config.region,"time":event_time,
         "source":input.source,"detail-type":input.detail_type,"resources":input.resources,"detail":detail
