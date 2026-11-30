@@ -83,8 +83,11 @@ async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> Delivery
             .arn;
         return send_sqs(client, config, job, arn, job.event.to_string(), None).await;
     }
-    let Some(body) = job.target.render(&job.event) else {
-        return rejected("InputPath did not resolve for this event");
+    if let Some(bus) = config.target_bus(&job.target.arn) {
+        return DeliveryResult::Forward { bus };
+    }
+    let Some(body) = job.target.render(&job.event, &job.rule_arn, job.accepted) else {
+        return rejected("Target input could not be rendered for this event");
     };
     if job.target.arn.starts_with("arn:aws:sqs:") {
         let group = match job.target.message_group(&job.event) {
@@ -93,8 +96,33 @@ async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> Delivery
         };
         return send_sqs(client, config, job, &job.target.arn, body, group).await;
     }
+    if let Some(target) = config.process_targets.get(&job.target.arn) {
+        if body.len() > 512 * 1024 {
+            return rejected("Rendered worker input exceeds the delivery limit");
+        }
+        let Some(timeout) = request_timeout(job) else {
+            return DeliveryResult::Expired;
+        };
+        let id = store::derived_id("process", &job.id);
+        let mut url = target.worker_url.clone();
+        url.set_path(&format!("/v1/runs/{id}"));
+        return match client
+            .post(url)
+            .bearer_auth(&target.token)
+            .json(&json!({"job":target.job,"input":body}))
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(response) if response.status() == reqwest::StatusCode::ACCEPTED => {
+                DeliveryResult::Accepted { message_id: id }
+            }
+            Ok(response) => service_failure("Process worker", response.status(), ""),
+            Err(error) => transport_error("Process worker", &error),
+        };
+    }
     let Some(target) = config.https_targets.get(&job.target.arn) else {
-        return rejected("HTTPS destination binding is no longer configured");
+        return rejected("Destination binding is no longer configured");
     };
     let request = client
         .post(target.url.clone())

@@ -383,11 +383,15 @@ impl RaftStateMachine<TypeConfig> for Storage {
         self.run(move |db| {
             let tables: BTreeMap<String, Table> = decode(&data)?;
             let tx = db.transaction()?;
-            for (table, columns) in SNAPSHOT_TABLES {
-                let rows = tables
-                    .get(*table)
-                    .ok_or_else(|| anyhow::anyhow!("snapshot is missing {table}"))?;
+            for (table, columns) in SNAPSHOT_TABLES.iter().chain(crate::archive::TABLES) {
                 tx.execute(&format!("DELETE FROM {table}"), [])?;
+                let rows = match tables.get(*table) {
+                    Some(rows) => rows,
+                    None if crate::archive::TABLES.iter().any(|(name, _)| name == table) => {
+                        continue;
+                    }
+                    None => anyhow::bail!("snapshot is missing {table}"),
+                };
                 let placeholders = vec!["?"; columns.split(',').count()].join(",");
                 let mut stmt = tx.prepare(&format!(
                     "INSERT INTO {table}({columns}) VALUES({placeholders})"
@@ -440,7 +444,7 @@ impl RaftSnapshotBuilder<TypeConfig> for Storage {
                 ),
             };
             let mut tables = BTreeMap::new();
-            for (table, columns) in SNAPSHOT_TABLES {
+            for (table, columns) in SNAPSHOT_TABLES.iter().chain(crate::archive::TABLES) {
                 let cast = columns
                     .split(',')
                     .map(|column| format!("CAST({column} AS TEXT)"))

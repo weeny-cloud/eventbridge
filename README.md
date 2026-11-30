@@ -1,6 +1,6 @@
 # Weeny EventBridge
 
-A durable Rust event bus for Linux. Use the AWS EventBridge Rules CLI and SDKs to publish events, manage buses and rules, and route matches to SQS Standard or FIFO. An operator-configured HTTPS target lets the same rule notify your app.
+A durable Rust event bus for Linux. Use the AWS EventBridge Rules CLI and SDKs to publish events, manage buses and rules, and route matches to SQS Standard or FIFO. Route the same event to a local bus, an operator-configured HTTPS endpoint, or a named Linux job. Transform target input and archive matching events for replay.
 
 Run one process with SQLite or three voting members with Raft. Publish acknowledgements follow durable commit of the event and its matched deliveries. Each target retries independently. Receivers can deduplicate with a stable delivery ID, and operators can reconcile attempts through the signed ledger.
 

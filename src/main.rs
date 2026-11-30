@@ -1,4 +1,5 @@
 mod api;
+mod archive;
 mod auth;
 mod catalog;
 mod cluster;
@@ -8,6 +9,7 @@ mod pattern;
 mod publish;
 mod raft_storage;
 mod store;
+mod transform;
 
 use anyhow::{Context, Result, ensure};
 use axum::serve::ListenerExt;
@@ -171,6 +173,7 @@ async fn main() -> Result<()> {
                 }
             }
             let client = client.build()?;
+            tokio::spawn(archive::run(engine.clone()));
             tokio::spawn(delivery::run(
                 engine.clone(),
                 config.clone(),

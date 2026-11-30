@@ -38,6 +38,14 @@ jobs:
           git -C "$RUNNER_TEMP/queue" fetch --depth=1 https://github.com/weeny-cloud/queue.git "$QUEUE_REVISION"
           git -C "$RUNNER_TEMP/queue" checkout --detach FETCH_HEAD
           cargo build --release --locked --manifest-path "$RUNNER_TEMP/queue/Cargo.toml"
+      - name: Build pinned Scheduler for the portable events contract
+        env:
+          SCHEDULER_REVISION: 15ef97f5373ed0202fc1864d2e54ef70088abb13
+        run: |
+          git init "$RUNNER_TEMP/scheduler"
+          git -C "$RUNNER_TEMP/scheduler" fetch --depth=1 https://github.com/weeny-cloud/scheduler.git "$SCHEDULER_REVISION"
+          git -C "$RUNNER_TEMP/scheduler" checkout --detach FETCH_HEAD
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked --manifest-path "$RUNNER_TEMP/scheduler/Cargo.toml"
       - name: AWS SDK and local recovery
         run: |
           python3 -m venv "$RUNNER_TEMP/eventbridge-venv"
@@ -48,6 +56,10 @@ jobs:
           "$RUNNER_TEMP/eventbridge-venv/bin/python" tests/recipe.py \
             --binary target/release/weeny-eventbridge \
             --queue-binary "$RUNNER_TEMP/queue/target/release/weeny-queue"
+          "$RUNNER_TEMP/eventbridge-venv/bin/python" tests/portable_events.py \
+            --binary target/release/weeny-eventbridge \
+            --queue-binary "$RUNNER_TEMP/queue/target/release/weeny-queue" \
+            --scheduler-binary target/release/weeny-scheduler
       - name: Package Linux binary
         run: |
           python3 packaging/archive.py --binary target/release/weeny-eventbridge             --target "${{ matrix.target }}" --output "dist/weeny-eventbridge-linux-${{ matrix.arch }}.tar.gz"
