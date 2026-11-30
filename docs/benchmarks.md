@@ -33,6 +33,12 @@ The same driver can use three independent Linux hosts with SSH access. Run it on
 
 **Qualification gaps:** Three independent Linux hosts and authorized real AWS credentials were unavailable for the local run. Process SIGKILL, LinuxKit storage and local cluster recovery do not establish host or power-loss behavior across independent failure domains.
 
+## Qualify a production topology
+
+Use disposable machines with the same disk class, filesystem and memory limits as the intended deployment. Drive steady traffic with a realistic envelope size and target fan-out for long enough to include a snapshot, backup and retention sweep. Record publish p99, oldest due work, database and WAL growth, disk headroom during snapshot creation, and peak voter RSS. Compare acknowledgement IDs with the receipts and ledger. Validate both duplicate handling and drain time after a temporary destination outage.
+
+Stop one entire voter host during the run and verify the other two continue acknowledging. Start an empty replacement and verify it installs the snapshot and restores a majority after either original voter is stopped. Separately, fence all old nodes and restore an application backup into three fresh directories. Confirm the recovery point, outstanding work and credential bindings before reopening traffic. Record the measured recovery time and any duplicate destination receipts.
+
 ## Throughput and failure comparison
 
 For the production-broker comparison, run [NATS JetStream](https://github.com/nats-io/nats-server) with three file-backed replicas, `sync_interval: always` and two replicated durable pull consumers. Each candidate uses the same Weeny Queue journal and TLS receiver, a nested field filter, 10% unmatched events and roughly 1 KiB per event. Weeny commits the fan-out with the publish. JetStream commits the event to its retained stream and the two provisioned consumers independently evaluate the payload. The JetStream adapter acknowledges only after the destination replies and is included in resource totals.

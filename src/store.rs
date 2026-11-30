@@ -36,6 +36,7 @@ CREATE INDEX IF NOT EXISTS targets_by_arn ON targets(bus,arn,rule);
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, bus TEXT NOT NULL, accepted INTEGER NOT NULL, event TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_by_age ON events(accepted,id);
 CREATE TABLE IF NOT EXISTS deliveries (
     id TEXT PRIMARY KEY, event_id TEXT NOT NULL, rule_arn TEXT NOT NULL, accepted INTEGER NOT NULL,
     target TEXT NOT NULL, destination TEXT NOT NULL, available INTEGER NOT NULL, phase INTEGER NOT NULL DEFAULT 0,
@@ -301,6 +302,10 @@ pub enum Command {
     Complete {
         outcome: CompletionReport,
     },
+    PruneHistory {
+        before: i64,
+        ids: Vec<String>,
+    },
 }
 
 impl std::fmt::Debug for Command {
@@ -313,6 +318,7 @@ impl std::fmt::Debug for Command {
             Self::Claim { .. } => "Claim",
             Self::Dispatch { .. } => "Dispatch",
             Self::Complete { .. } => "Complete",
+            Self::PruneHistory { .. } => "PruneHistory",
         })
     }
 }
@@ -391,6 +397,9 @@ pub fn decode_event(raw: &str) -> serde_json::Result<Value> {
 
 pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Applied> {
     match command {
+        Command::PruneHistory { before, ids } => {
+            crate::retention::prune(tx, before, &ids).map(Applied::Api)
+        }
         Command::Catalog(mutation) => catalog::write(tx, mutation).map(Applied::Api),
         Command::Archive(mutation) => crate::archive::write(tx, mutation, false).map(Applied::Api),
         Command::ArchiveAws(mutation) => {

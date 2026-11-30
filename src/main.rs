@@ -7,7 +7,9 @@ mod delivery;
 mod model;
 mod pattern;
 mod publish;
+mod raft_snapshot;
 mod raft_storage;
+mod retention;
 mod store;
 mod transform;
 
@@ -55,6 +57,9 @@ enum Action {
         cluster_token: Option<String>,
         #[arg(long, default_value_t = 20_000, value_parser = clap::value_parser!(u64).range(1..))]
         snapshot_interval: u64,
+        /// Keep completed history for this many days. Archive entries retain their own policy.
+        #[arg(long, env = "WEENY_EVENTBRIDGE_HISTORY_RETENTION_DAYS", value_parser = clap::value_parser!(u16).range(1..=3650))]
+        history_retention_days: Option<u16>,
     },
     Backup {
         #[arg(long)]
@@ -124,6 +129,7 @@ async fn main() -> Result<()> {
             cluster_listen,
             cluster_token,
             snapshot_interval,
+            history_retention_days,
         } => {
             let config: Arc<model::Config> = Arc::new(
                 serde_json::from_slice(&fs::read(config)?).context("invalid EventBridge config")?,
@@ -174,6 +180,9 @@ async fn main() -> Result<()> {
             }
             let client = client.build()?;
             tokio::spawn(archive::run(engine.clone()));
+            if let Some(days) = history_retention_days {
+                tokio::spawn(retention::run(engine.clone(), days));
+            }
             tokio::spawn(delivery::run(
                 engine.clone(),
                 config.clone(),
