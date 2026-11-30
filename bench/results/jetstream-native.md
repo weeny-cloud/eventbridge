@@ -65,3 +65,26 @@ Run the matrix with `bash bench/native.sh --jetstream` in the Linux workflow. Th
 ## Validation
 
 Every reported benchmark trial used disposable loopback services. A local five-mode smoke test exercised both direct JetStream modes, both adapter schedules, and Weeny. A separate local leader-kill smoke test settled both external delivery routes. Weeny replayed six SQS sends with their original delivery IDs. JetStream had no repeat receipts in that single crash. These fault trials are outside the latency and throughput summary.
+
+## Why test group commit at publish ingress
+
+Each signed `PutEvents` becomes one `raft.client_write`. In pinned OpenRaft 0.9.26 the leader wraps that client command in a one-element vector. Its core waits for the append callback before continuing. Weeny's storage adapter commits one FULL-synchronous SQLite transaction per append call. The later state-machine apply can already group committed entries into one SQLite transaction. JetStream 2.15.3 drains queued leader proposals, flushing at 256 KiB or 4,096 entries and sending the remaining entries immediately. [Weeny submission](../../src/cluster.rs) · [Weeny log append and apply](../../src/raft_storage.rs) · [OpenRaft core source](https://docs.rs/openraft/0.9.26/src/openraft/core/raft_core.rs.html) · [JetStream leader loop](https://github.com/nats-io/nats-server/blob/2a9066eb57ff4aa50d8e6a979bdfbd6a8b9db251/server/raft.go#L3723-L3810)
+
+An instrumented local experiment used three voter processes on one macOS ARM64 host. Each trial offered 600 ten-event signed requests at 5,000 events/s, with eight concurrent requests, about 1 KiB per event, one active rule and zero matching events. The driver checked that all 6,000 returned IDs were distinct, the leader stored 6,000 events and the delivery ledger was empty. Both versions recorded entry counts and timings around each SQLite append and apply commit. The prototype combined up to eight already queued publish requests into one Raft command and applied each request with its original event IDs and timestamp in a single transaction. Each caller received its own result after commit. The worker waited for the current group to finish and imposed no timer to fill the next group.
+
+| Run order | Build | Elapsed seconds | Call-to-ack p99 ms | Leader log commits | Leader apply commits |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Current | 7.72 | 154.0 | 600 | 233 |
+| 2 | Grouped | 4.28 | 101.1 | 150 | 150 |
+| 3 | Grouped | 4.22 | 97.1 | 150 | 150 |
+| 4 | Current | 8.11 | 165.8 | 600 | 256 |
+| 5 | Current | 9.39 | 201.6 | 600 | 242 |
+| 6 | Grouped | 5.59 | 283.6 | 150 | 150 |
+
+In the baseline, median leader append work before commit took 62–67 μs per trial. Median commit time was 7.6–8.1 ms. Grouping cut leader append commits by 75% and raised median accepted throughput from 739 to 1,402 events/s. The grouped p99 ranged from 97 to 284 ms, including the worst trial. The machine saturated well below the offered rate for both builds, and compilation overlapped part of the experiment. Absolute timings and the size of the speedup need independent native Linux validation. Direct comparison with the Linux JetStream numbers would mix hosts and filesystems.
+
+Four mixed runs on the same Mac offered 1,500 events at 1,000/s, with 1,350 matches routed to both SQS and HTTPS. Current, grouped, grouped and current builds drained 83.3, 74.3, 84.7 and 79.0 events/s respectively. Their publish p99s were 149, 478, 147 and 156 ms. All four reconciled all 1,350 IDs once at each destination. The single in-flight group introduced head-of-line waiting behind quorum and apply. The mixed runs showed no consistent gain. The next candidate to test is bounded pipelining of groups so the leader can form and submit a second group while the first awaits quorum. Compare it against current on both native Linux workloads and include low-rate single requests to expose batching delay.
+
+A production candidate needs a bound on serialized bytes as well as request count, backpressure on queued bytes, and an upgrade strategy for the grouped log command. The replication transport accepts at most 28 MiB per request and currently permits up to three entries per RPC. Test mixed-size traffic, overlapping catalog mutations, partial batch errors, minority refusal and a leader change with queued writes before enabling grouping. Preserve each caller's timeout budget, commit ordering, and result mapping. The prototype ran only in a disposable checkout.
+
+Two smaller opportunities remain. A successful all-unmatched publish wakes the dispatcher, which then queries for work through the same SQLite connection mutex used by replication. Carrying an internal “created deliveries” flag from committed apply could avoid that query while retaining the retry timer. A separate measurement should count log entries reread and decoded for replication and state-machine apply under the same mutex. Those counts can establish whether a separate WAL reader or a bounded recent-entry cache pays for its invalidation and recovery complexity. [Publish notification](../../src/cluster.rs) · [Dispatcher](../../src/delivery.rs) · [Work query](../../src/store.rs)
