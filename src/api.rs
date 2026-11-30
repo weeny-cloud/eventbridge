@@ -489,10 +489,9 @@ fn parse_operation(
                 .into_iter()
                 .map(|entry| entry.map(|(event, _)| event))
                 .collect();
-            Ok(Operation::Write(Command::PublishAws(store::PublishBatch {
-                time,
-                entries,
-            })))
+            Ok(Operation::Write(Command::PublishAwsV2(
+                store::PublishBatch { time, entries },
+            )))
         }
         "CreateEventBus" => {
             let input: CreateBus = parse(body)?;

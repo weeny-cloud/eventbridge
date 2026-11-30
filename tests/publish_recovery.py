@@ -78,7 +78,8 @@ def run(binary, previous, directory):
         with sqlite3.connect(f"file:{successor.data}/eventbridge.sqlite?mode=ro", uri=True) as db:
             groups, = db.execute(
                 "SELECT count(*) FROM raft_log WHERE "
-                "json_type(CAST(entry AS TEXT), '$.payload.Normal.PublishGroupAws')='array' "
+                "json_type(CAST(entry AS TEXT), '$.payload.Normal.PublishGroupAwsV2')='array' "
+                "OR json_type(CAST(entry AS TEXT), '$.payload.Normal.PublishGroupAws')='array' "
                 "OR json_type(CAST(entry AS TEXT), '$.payload.Normal.PublishGroup')='array'"
             ).fetchone()
         assert groups, "fixture did not write a grouped log entry"

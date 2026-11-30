@@ -1,7 +1,7 @@
 use crate::{
     auth, catalog,
     model::{Target, now},
-    pattern,
+    pattern::{self, MatchMode},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -293,10 +293,13 @@ pub enum Command {
     Catalog(catalog::Mutation),
     Archive(crate::archive::Mutation),
     ArchiveAws(crate::archive::Mutation),
+    ArchiveAwsV2(crate::archive::Mutation),
     Publish(PublishBatch),
     PublishGroup(Vec<PublishBatch>),
     PublishAws(PublishBatch),
     PublishGroupAws(Vec<PublishBatch>),
+    PublishAwsV2(PublishBatch),
+    PublishGroupAwsV2(Vec<PublishBatch>),
     Claim {
         time: i64,
         limit: usize,
@@ -322,9 +325,11 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Catalog(_) => "Catalog",
-            Self::Archive(_) | Self::ArchiveAws(_) => "Archive",
-            Self::Publish(_) | Self::PublishAws(_) => "Publish",
-            Self::PublishGroup(_) | Self::PublishGroupAws(_) => "PublishGroup",
+            Self::Archive(_) | Self::ArchiveAws(_) | Self::ArchiveAwsV2(_) => "Archive",
+            Self::Publish(_) | Self::PublishAws(_) | Self::PublishAwsV2(_) => "Publish",
+            Self::PublishGroup(_) | Self::PublishGroupAws(_) | Self::PublishGroupAwsV2(_) => {
+                "PublishGroup"
+            }
             Self::Claim { .. } => "Claim",
             Self::Dispatch { .. } => "Dispatch",
             Self::Complete { .. } => "Complete",
@@ -413,14 +418,21 @@ pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Applied> {
             expiry,
         } => crate::retention::prune(tx, before, &ids, expiry).map(Applied::Api),
         Command::Catalog(mutation) => catalog::write(tx, mutation).map(Applied::Api),
-        Command::Archive(mutation) => crate::archive::write(tx, mutation, false).map(Applied::Api),
-        Command::ArchiveAws(mutation) => {
-            crate::archive::write(tx, mutation, true).map(Applied::Api)
+        Command::Archive(mutation) => {
+            crate::archive::write(tx, mutation, MatchMode::Legacy).map(Applied::Api)
         }
-        Command::Publish(batch) => publish(tx, batch, false).map(Applied::Api),
-        Command::PublishAws(batch) => publish(tx, batch, true).map(Applied::Api),
-        Command::PublishGroup(batches) => publish_group(tx, batches, false),
-        Command::PublishGroupAws(batches) => publish_group(tx, batches, true),
+        Command::ArchiveAws(mutation) => {
+            crate::archive::write(tx, mutation, MatchMode::Aws).map(Applied::Api)
+        }
+        Command::ArchiveAwsV2(mutation) => {
+            crate::archive::write(tx, mutation, MatchMode::AwsNumeric).map(Applied::Api)
+        }
+        Command::Publish(batch) => publish(tx, batch, MatchMode::Legacy).map(Applied::Api),
+        Command::PublishAws(batch) => publish(tx, batch, MatchMode::Aws).map(Applied::Api),
+        Command::PublishAwsV2(batch) => publish(tx, batch, MatchMode::AwsNumeric).map(Applied::Api),
+        Command::PublishGroup(batches) => publish_group(tx, batches, MatchMode::Legacy),
+        Command::PublishGroupAws(batches) => publish_group(tx, batches, MatchMode::Aws),
+        Command::PublishGroupAwsV2(batches) => publish_group(tx, batches, MatchMode::AwsNumeric),
         Command::Claim {
             time,
             limit,
@@ -447,16 +459,16 @@ pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Applied> {
 fn publish_group(
     tx: &Transaction<'_>,
     batches: Vec<PublishBatch>,
-    aws_parity: bool,
+    mode: MatchMode,
 ) -> Result<Applied> {
     let answers = batches
         .into_iter()
-        .map(|batch| publish(tx, batch, aws_parity))
+        .map(|batch| publish(tx, batch, mode))
         .collect::<Result<Vec<_>>>()?;
     Ok(Applied::Group(answers))
 }
 
-fn publish(tx: &Transaction<'_>, batch: PublishBatch, aws_parity: bool) -> Result<Answer> {
+fn publish(tx: &Transaction<'_>, batch: PublishBatch, mode: MatchMode) -> Result<Answer> {
     let PublishBatch { time, entries } = batch;
     let mut responses = Vec::with_capacity(entries.len());
     let mut failures = 0;
@@ -480,8 +492,8 @@ fn publish(tx: &Transaction<'_>, batch: PublishBatch, aws_parity: bool) -> Resul
         }
     }
     for (bus, events) in buses {
-        crate::archive::capture(tx, &bus, &events, time, false, aws_parity)?;
-        delivery_ready |= route(tx, &bus, events, time, &[], true, aws_parity)?;
+        crate::archive::capture(tx, &bus, &events, time, false, mode)?;
+        delivery_ready |= route(tx, &bus, events, time, &[], true, mode)?;
     }
     let mut answer = Answer::ok(json!({"Entries":responses,"FailedEntryCount":failures}));
     answer.delivery_ready = delivery_ready;
@@ -495,7 +507,7 @@ pub fn route(
     time: i64,
     filter: &[String],
     allow_forward: bool,
-    aws_parity: bool,
+    mode: MatchMode,
 ) -> Result<bool> {
     let mut delivery_ready = false;
     let mut active_rules = tx.prepare_cached(
@@ -524,7 +536,7 @@ pub fn route(
         .into_iter()
         .map(|(id, event)| {
             let mut event = decode_event(event.get())?;
-            if aws_parity {
+            if mode.uses_aws_paths() {
                 pattern::prepare(&mut event);
             }
             Ok((id, event))
@@ -538,7 +550,7 @@ pub fn route(
         let pattern: Value = serde_json::from_str(&pattern)?;
         let matches: Vec<_> = events
             .iter()
-            .filter(|(_, event)| pattern::matches_prepared(&pattern, event, aws_parity))
+            .filter(|(_, event)| pattern::matches_prepared(&pattern, event, mode))
             .collect();
         if matches.is_empty() {
             continue;
@@ -600,6 +612,7 @@ pub enum DeliveryResult {
     Expired,
     Forward { bus: String },
     ForwardAws { bus: String },
+    ForwardAwsV2 { bus: String },
 }
 
 struct Delivery {
@@ -846,7 +859,7 @@ fn forward(
     attempt: u32,
     bus: &str,
     time: i64,
-    aws_parity: bool,
+    mode: MatchMode,
 ) -> Result<Option<String>> {
     let source: Option<(String, String)> = tx
         .query_row(
@@ -871,20 +884,20 @@ fn forward(
         params![new_id, bus, time, raw.get()],
     )?;
     let events = vec![(new_id.clone(), raw)];
-    crate::archive::capture(tx, bus, &events, time, true, aws_parity)?;
-    route(tx, bus, events, time, &[], false, aws_parity)?;
+    crate::archive::capture(tx, bus, &events, time, true, mode)?;
+    route(tx, bus, events, time, &[], false, mode)?;
     Ok(Some(new_id))
 }
 
 fn complete(tx: &Transaction<'_>, mut report: CompletionReport) -> Result<()> {
     let forwarding = match &report.result {
-        DeliveryResult::Forward { bus } => Some((bus, false)),
-        DeliveryResult::ForwardAws { bus } => Some((bus, true)),
+        DeliveryResult::Forward { bus } => Some((bus, MatchMode::Legacy)),
+        DeliveryResult::ForwardAws { bus } => Some((bus, MatchMode::Aws)),
+        DeliveryResult::ForwardAwsV2 { bus } => Some((bus, MatchMode::AwsNumeric)),
         _ => None,
     };
-    if let Some((bus, aws_parity)) = forwarding {
-        report.result = match forward(tx, &report.id, report.attempt, bus, report.time, aws_parity)?
-        {
+    if let Some((bus, mode)) = forwarding {
+        report.result = match forward(tx, &report.id, report.attempt, bus, report.time, mode)? {
             Some(message_id) => DeliveryResult::Accepted { message_id },
             None => DeliveryResult::Reject {
                 error: "Local event bus no longer exists".into(),
@@ -934,7 +947,8 @@ fn complete(tx: &Transaction<'_>, mut report: CompletionReport) -> Result<()> {
     let (outcome, error) = match &report.result {
         DeliveryResult::Accepted { .. }
         | DeliveryResult::Forward { .. }
-        | DeliveryResult::ForwardAws { .. } => unreachable!(),
+        | DeliveryResult::ForwardAws { .. }
+        | DeliveryResult::ForwardAwsV2 { .. } => unreachable!(),
         DeliveryResult::Retry { error, uncertain } => (
             if *uncertain { "unknown" } else { "retryable" },
             Some(error.as_str()),
@@ -957,7 +971,8 @@ fn complete(tx: &Transaction<'_>, mut report: CompletionReport) -> Result<()> {
     match &report.result {
         DeliveryResult::Accepted { .. }
         | DeliveryResult::Forward { .. }
-        | DeliveryResult::ForwardAws { .. } => unreachable!(),
+        | DeliveryResult::ForwardAws { .. }
+        | DeliveryResult::ForwardAwsV2 { .. } => unreachable!(),
         DeliveryResult::Retry { error, .. }
             if run.phase_attempts < run.max_attempts() && report.time < run.deadline() =>
         {
@@ -1202,6 +1217,48 @@ mod tests {
         let captured: String =
             tx.query_row("SELECT event_id FROM archive_events", [], |row| row.get(0))?;
         assert_eq!(captured, "old");
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_publish_version_preserves_historical_delivery_and_archive_rows() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(crate::archive::SCHEMA)?;
+        let tx = db.transaction()?;
+        let pattern = json!({"detail":{"amount":[{"numeric":[">",1]}]}}).to_string();
+        tx.execute(
+            "INSERT INTO archives VALUES ('history','archive/history','b','bus/b',NULL,?1,0,0,0)",
+            [&pattern],
+        )?;
+        tx.execute(
+            "INSERT INTO rules VALUES ('b','test','rule','account',?1,NULL,1,'{}')",
+            [&pattern],
+        )?;
+        tx.execute(
+            "INSERT INTO targets VALUES ('b','test','target','queue','{}')",
+            [],
+        )?;
+        let rounded = serde_json::from_str::<Value>("1.23456789012345678")?;
+        let event = |id: &str, amount: Value| json!({"Ok":{"id":id,"bus":"b","event":{"detail":{"amount":amount}}}});
+        for (command, ids) in [
+            ("Publish", ["old-large", "old-rounded"]),
+            ("PublishAws", ["aws-large", "aws-rounded"]),
+            ("PublishAwsV2", ["new-large", "new-rounded"]),
+        ] {
+            let wire = json!({(command):{"time":11,"entries":[
+                event(ids[0], json!(6_000_000_000u64)), event(ids[1], rounded.clone()),
+            ]}});
+            apply(&tx, decode(&serde_json::to_vec(&wire)?)?)?;
+        }
+        for table in ["archive_events", "deliveries"] {
+            let mut statement =
+                tx.prepare(&format!("SELECT event_id FROM {table} ORDER BY event_id"))?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(ids, ["aws-rounded", "new-large", "old-rounded"]);
+        }
         Ok(())
     }
 

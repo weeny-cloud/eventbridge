@@ -84,7 +84,7 @@ async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> Delivery
         return send_sqs(client, config, job, arn, job.event.to_string(), None).await;
     }
     if let Some(bus) = config.target_bus(&job.target.arn) {
-        return DeliveryResult::ForwardAws { bus };
+        return DeliveryResult::ForwardAwsV2 { bus };
     }
     let Some(body) = job.target.render(&job.event, &job.rule_arn, job.accepted) else {
         return rejected("Target input could not be rendered for this event");
