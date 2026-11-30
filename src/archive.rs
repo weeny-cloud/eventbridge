@@ -24,7 +24,6 @@ CREATE TABLE IF NOT EXISTS archive_events (
     captured INTEGER NOT NULL, forwarded INTEGER NOT NULL, PRIMARY KEY(archive,seq)
 );
 CREATE INDEX IF NOT EXISTS archive_events_in_order ON archive_events(archive,occurred,seq);
-CREATE INDEX IF NOT EXISTS archive_events_by_event ON archive_events(event_id);
 CREATE INDEX IF NOT EXISTS archive_events_by_age ON archive_events(archive,captured,seq);
 CREATE TABLE IF NOT EXISTS replays (
     name TEXT PRIMARY KEY, archive TEXT NOT NULL, state TEXT NOT NULL, started INTEGER NOT NULL,

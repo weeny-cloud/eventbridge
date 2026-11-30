@@ -8,6 +8,7 @@ mod model;
 mod pattern;
 mod publish;
 mod raft_snapshot;
+mod raft_snapshot_io;
 mod raft_storage;
 mod retention;
 mod store;
@@ -144,6 +145,9 @@ async fn main() -> Result<()> {
             };
             let db = Database::open(&data_dir.join(DB_FILE))?;
             db.seed_default(&config.bus_arn("default"))?;
+            if history_retention_days.is_some() {
+                db.prepare_history_retention()?;
+            }
             check_identity(&data_dir, node_id, &config)?;
             let _checkpoint = db.start_checkpoints(&data_dir.join(DB_FILE))?;
             let cluster = if let (Some(id), Some(token)) = (node_id, cluster_token) {

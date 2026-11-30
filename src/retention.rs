@@ -5,8 +5,9 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{Connection, Transaction, params};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BATCH: usize = 512;
 const DAY_MS: i64 = 86_400_000;
@@ -16,6 +17,48 @@ const DAY_MS: i64 = 86_400_000;
 const CAN_PRUNE: &str = "NOT EXISTS (SELECT 1 FROM archive_events a WHERE a.event_id=e.id)
     AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id=e.id
         AND (d.outcome IS NULL OR coalesce(d.finished,d.accepted)>=?1))";
+
+// An active replay keeps its start-time retention window. Even if a row has
+// since expired for new replays, preserve it while an active replay can use it.
+const ARCHIVE_CUTOFF: &str = "min(?1-a.days*86400000, coalesce(
+    (SELECT min(CAST(json_extract(r.request, '$.keep_after') AS INTEGER))
+     FROM replays r WHERE r.archive=a.name AND r.state IN ('STARTING','RUNNING','CANCELLING')),
+    ?1))";
+
+#[derive(Deserialize, Serialize)]
+pub struct ArchiveExpiry {
+    time: i64,
+    name: String,
+}
+
+fn expired_archive(db: &Connection, time: i64) -> Result<Option<ArchiveExpiry>> {
+    use rusqlite::OptionalExtension;
+
+    let name = db
+        .prepare_cached(&format!(
+            "SELECT a.name FROM archives a
+         WHERE a.days>0 AND (
+            SELECT min(e.captured) FROM archive_events e WHERE e.archive=a.name
+         ) < {ARCHIVE_CUTOFF}
+         ORDER BY (SELECT min(e.captured) FROM archive_events e WHERE e.archive=a.name)
+            + a.days*86400000,a.name LIMIT 1"
+        ))?
+        .query_row([time], |row| row.get::<_, String>(0))
+        .optional()?;
+    Ok(name.map(|name| ArchiveExpiry { time, name }))
+}
+
+fn expire_archive(tx: &Transaction<'_>, expiry: ArchiveExpiry) -> Result<()> {
+    tx.prepare_cached(&format!(
+        "DELETE FROM archive_events WHERE archive=?2 AND seq IN (
+            SELECT e.seq FROM archive_events e JOIN archives a ON a.name=e.archive
+            WHERE e.archive=?2 AND a.days>0 AND e.captured < {ARCHIVE_CUTOFF}
+            ORDER BY e.captured,e.seq LIMIT 1024
+        )"
+    ))?
+    .execute(params![expiry.time, expiry.name])?;
+    Ok(())
+}
 
 type Cursor = (i64, String);
 
@@ -53,7 +96,15 @@ fn scan(db: &Connection, before: i64, cursor: Option<&Cursor>) -> Result<Batch> 
     })
 }
 
-pub fn prune(tx: &Transaction<'_>, before: i64, ids: &[String]) -> Result<Answer> {
+pub fn prune(
+    tx: &Transaction<'_>,
+    before: i64,
+    ids: &[String],
+    expiry: Option<ArchiveExpiry>,
+) -> Result<Answer> {
+    if let Some(expiry) = expiry {
+        expire_archive(tx, expiry)?;
+    }
     let mut event = tx.prepare_cached(&format!(
         "DELETE FROM events AS e WHERE accepted<?1 AND id=?2 AND {CAN_PRUNE}"
     ))?;
@@ -82,25 +133,34 @@ pub async fn run(engine: Engine, days: u16) {
             delay = Duration::from_secs(1);
             continue;
         }
-        let before = now().saturating_sub(i64::from(days) * DAY_MS);
+        let started = Instant::now();
+        let time = now();
+        let before = time.saturating_sub(i64::from(days) * DAY_MS);
         let position = cursor.clone();
-        let batch = match engine
+        let (batch, expiry) = match engine
             .db
-            .run(move |db| scan(db, before, position.as_ref()))
+            .run(move |db| {
+                Ok((
+                    scan(db, before, position.as_ref())?,
+                    expired_archive(db, time)?,
+                ))
+            })
             .await
         {
-            Ok(batch) => batch,
+            Ok(work) => work,
             Err(error) => {
                 eprintln!("history retention scan failed: {error:#}");
                 delay = Duration::from_secs(60);
                 continue;
             }
         };
-        if !batch.eligible.is_empty()
+        let archiving = expiry.is_some();
+        if (archiving || !batch.eligible.is_empty())
             && engine
                 .write(Command::PruneHistory {
                     before,
                     ids: batch.eligible,
+                    expiry,
                 })
                 .await
                 .status
@@ -110,8 +170,11 @@ pub async fn run(engine: Engine, days: u16) {
             continue;
         }
         cursor = batch.next;
-        delay = if cursor.is_some() {
-            Duration::from_millis(250)
+        delay = if cursor.is_some() || archiving {
+            // Leave time for client writes between maintenance batches. Bound
+            // the pause by the work just performed, so fast batches can keep
+            // up with the clustered publish path.
+            started.elapsed().min(Duration::from_millis(25))
         } else {
             Duration::from_secs(60)
         };
@@ -121,6 +184,47 @@ pub async fn run(engine: Engine, days: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_expiry_runs_in_batches_and_preserves_active_replay_window() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(crate::store::SCHEMA)?;
+        conn.execute_batch(crate::archive::SCHEMA)?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"INSERT INTO archives VALUES ('finite','arn:finite','default','arn:source',NULL,NULL,1,0,2500),
+            ('forever','arn:forever','default','arn:source',NULL,NULL,0,0,1);
+            WITH RECURSIVE expired(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM expired WHERE n<2500)
+            INSERT INTO archive_events SELECT 'finite',n,printf('event-%05d',n),0,n,0 FROM expired;
+            INSERT INTO archive_events VALUES ('forever',1,'permanent',0,0,0);
+            INSERT INTO replays(name,archive,state,started,request)
+                VALUES ('r','finite','RUNNING',2500,'{"keep_after":2000}');"#,
+        )?;
+        let time = DAY_MS * 2;
+        for expected in [1476, 501] {
+            let expiry = expired_archive(&tx, time)?.expect("expired archive");
+            prune(&tx, time - DAY_MS, &[], Some(expiry))?;
+            assert_eq!(
+                tx.query_row(
+                    "SELECT count(*) FROM archive_events WHERE archive='finite'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                expected
+            );
+        }
+        assert!(expired_archive(&tx, time)?.is_none());
+        tx.execute("UPDATE replays SET state='COMPLETED'", [])?;
+        let expiry = expired_archive(&tx, time)?.expect("replay no longer pins rows");
+        prune(&tx, time - DAY_MS, &[], Some(expiry))?;
+        assert!(expired_archive(&tx, time)?.is_none());
+        assert_eq!(
+            tx.query_row("SELECT event_id FROM archive_events", [], |row| row
+                .get::<_, String>(0))?,
+            "permanent"
+        );
+        Ok(())
+    }
 
     #[test]
     fn pruning_keeps_archive_references_pending_work_and_recent_outcomes() -> Result<()> {
@@ -149,6 +253,7 @@ mod tests {
         let wire = crate::store::encode(&Command::PruneHistory {
             before: 20,
             ids: batch.eligible,
+            expiry: None,
         })?;
         for _ in 0..2 {
             assert_eq!(
