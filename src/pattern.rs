@@ -6,7 +6,29 @@ pub fn validate(pattern: &Value) -> Result<(), &'static str> {
     let object = pattern
         .as_object()
         .ok_or("EventPattern must be an object")?;
-    validate_object(object, 0, &mut 0)
+    validate_object(object, 0, &mut 0)?;
+    if alternatives(object) > 1000 {
+        return Err("$or may produce at most 1000 pattern combinations");
+    }
+    Ok(())
+}
+
+fn alternatives(object: &Object) -> usize {
+    object.iter().fold(1usize, |count, (key, value)| {
+        let branches = if key == "$or" {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .fold(0usize, |total, branch| {
+                    total.saturating_add(alternatives(branch))
+                })
+        } else {
+            value.as_object().map_or(1, alternatives)
+        };
+        count.saturating_mul(branches)
+    })
 }
 
 fn validate_object(object: &Object, depth: usize, nodes: &mut usize) -> Result<(), &'static str> {
@@ -189,130 +211,236 @@ fn negatable(value: &Value) -> bool {
 }
 
 pub fn matches(pattern: &Value, event: &Value) -> bool {
-    pattern
-        .as_object()
-        .is_some_and(|p| matches_object(p, event))
+    let mut prepared = event.clone();
+    prepare(&mut prepared);
+    matches_prepared(pattern, &prepared, true)
 }
 
-fn matches_object(pattern: &Object, event: &Value) -> bool {
+pub fn prepare(event: &mut Value) {
+    prepare_paths(event, 128);
+}
+
+fn prepare_paths(event: &mut Value, remaining: usize) {
+    if remaining == 0 {
+        return;
+    }
+    match event {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| prepare_paths(item, remaining - 1)),
+        Value::Object(object) => {
+            object
+                .values_mut()
+                .for_each(|value| prepare_paths(value, remaining - 1));
+            let dotted = object
+                .keys()
+                .filter(|key| key.contains('.'))
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in dotted {
+                let segments = key.split('.').count();
+                if segments <= remaining.min(33)
+                    && let Some(value) = object.remove(&key)
+                {
+                    insert_dotted(object, &key, value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn matches_prepared(pattern: &Value, event: &Value, aws_parity: bool) -> bool {
+    pattern.as_object().is_some_and(|p| {
+        if aws_parity {
+            matches_object(p, event)
+        } else {
+            legacy_object(p, event)
+        }
+    })
+}
+
+// Commands recorded before the matcher change must produce the original
+// delivery and archive rows when a voter replays its old Raft suffix.
+fn legacy_object(pattern: &Object, event: &Value) -> bool {
     if let Some(items) = event.as_array() {
-        return items.iter().any(|item| matches_object(pattern, item));
+        return items.iter().any(|item| legacy_object(pattern, item));
     }
     let Some(event) = event.as_object() else {
         return false;
     };
-    matches_fields(pattern, event)
+    legacy_fields(pattern, event)
 }
 
-fn matches_fields(pattern: &Object, event: &Object) -> bool {
-    match_object_clauses(
-        pattern.iter().map(|(key, value)| (key.as_str(), value)),
-        event,
-    )
+fn legacy_fields(pattern: &Object, event: &Object) -> bool {
+    pattern
+        .iter()
+        .all(|(key, expected)| legacy_clause(key, expected, event))
 }
 
-fn match_object_clauses<'a>(
-    clauses: impl Iterator<Item = (&'a str, &'a Value)> + Clone,
-    event: &Object,
-) -> bool {
-    if !event.keys().any(|key| key.contains('.')) {
-        return match_clauses(clauses, event);
-    }
-    let mut expanded = event.clone();
-    for (key, value) in event.iter().filter(|(key, _)| key.contains('.')) {
-        if key.split('.').count() <= 33 {
-            insert_dotted(&mut expanded, key, value);
-        }
-    }
-    match_clauses(clauses, &expanded)
-}
-
-fn insert_dotted(event: &mut Object, key: &str, value: &Value) {
-    let Some((head, tail)) = key.split_once('.') else {
-        event.entry(key).or_insert_with(|| value.clone());
-        return;
-    };
-    if let Some(child) = event
-        .entry(head)
-        .or_insert_with(|| Value::Object(Object::new()))
-        .as_object_mut()
-    {
-        insert_dotted(child, tail, value);
-    }
-}
-
-fn match_clauses<'a>(
-    clauses: impl Iterator<Item = (&'a str, &'a Value)> + Clone,
-    event: &Object,
-) -> bool {
-    if clauses.clone().any(|(key, _)| key.contains('.')) {
-        let mut fields = std::collections::BTreeMap::<_, Vec<_>>::new();
-        for (key, expected) in clauses {
-            if key == "$or" {
-                if !match_clause(key, expected, event) {
-                    return false;
-                }
-            } else if let Some((head, tail)) = key.split_once('.') {
-                fields.entry(head).or_default().push((tail, expected));
-            } else if let Some(object) = expected.as_object() {
-                fields
-                    .entry(key)
-                    .or_default()
-                    .extend(object.iter().map(|(key, value)| (key.as_str(), value)));
-            } else if !match_clause(key, expected, event) {
-                return false;
-            }
-        }
-        return fields.into_iter().all(|(key, clauses)| {
-            event.get(key).map_or_else(
-                || match_clauses(clauses.iter().copied(), &Object::new()),
-                |value| match_child(&clauses, value),
-            )
-        });
-    }
-    let mut clauses = clauses;
-    clauses.all(|(key, expected)| match_clause(key, expected, event))
-}
-
-fn match_child(clauses: &[(&str, &Value)], actual: &Value) -> bool {
-    match actual {
-        Value::Array(items) => items.iter().any(|item| match_child(clauses, item)),
-        Value::Object(object) => match_object_clauses(clauses.iter().copied(), object),
-        _ => false,
-    }
-}
-
-fn match_clause(key: &str, expected: &Value, event: &Object) -> bool {
+fn legacy_clause(key: &str, expected: &Value, event: &Object) -> bool {
     if key == "$or" {
         return expected
             .as_array()
             .into_iter()
             .flatten()
-            .any(|branch| branch.as_object().is_some_and(|p| matches_fields(p, event)));
+            .any(|branch| branch.as_object().is_some_and(|p| legacy_fields(p, event)));
     }
     let actual = event.get(key);
     if let Some(nested) = expected.as_object() {
-        return actual.is_some_and(|value| matches_object(nested, value));
+        return actual.is_some_and(|value| legacy_object(nested, value));
     }
     expected
         .as_array()
         .into_iter()
         .flatten()
-        .any(|term| matches_term(term, actual))
+        .any(|term| matches_term(term, actual, false))
 }
 
-fn matches_term(term: &Value, actual: Option<&Value>) -> bool {
+fn matches_object(pattern: &Object, event: &Value) -> bool {
+    match event {
+        Value::Array(items) if !items.is_empty() => {
+            items.iter().any(|item| matches_object(pattern, item))
+        }
+        Value::Object(event) => matches_fields(pattern, event),
+        _ => matches_fields(pattern, &Object::new()),
+    }
+}
+
+fn matches_fields(pattern: &Object, event: &Object) -> bool {
+    match_clauses(
+        pattern.iter().map(|(key, value)| (key.as_str(), value)),
+        event,
+    )
+}
+
+fn insert_dotted(event: &mut Object, key: &str, value: Value) {
+    let (field, value) = if let Some((head, tail)) = key.split_once('.') {
+        let mut nested = Object::new();
+        insert_dotted(&mut nested, tail, value);
+        (head, Value::Object(nested))
+    } else {
+        (key, value)
+    };
+    merge_alias(event, field.to_owned(), value);
+}
+
+fn merge_alias(event: &mut Object, key: String, alias: Value) {
+    use serde_json::map::Entry;
+    match event.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(alias);
+        }
+        Entry::Occupied(mut entry) => match (entry.get_mut(), alias) {
+            (Value::Object(object), Value::Object(alias)) => {
+                for (key, value) in alias {
+                    merge_alias(object, key, value);
+                }
+            }
+            (Value::Array(values), alias) => values.push(alias),
+            (value, alias) => *value = Value::Array(vec![value.take(), alias]),
+        },
+    }
+}
+
+fn match_clauses<'a>(
+    mut clauses: impl Iterator<Item = (&'a str, &'a Value)> + Clone,
+    event: &Object,
+) -> bool {
+    if clauses
+        .clone()
+        .any(|(key, _)| key.contains('.') || key == "$or")
+    {
+        return match_combined(&clauses.collect::<Vec<_>>(), event, &mut 2048);
+    }
+    clauses.all(|(key, expected)| {
+        let actual = event.get(key);
+        if let Some(nested) = expected.as_object() {
+            matches_object(nested, actual.unwrap_or(&Value::Null))
+        } else {
+            match_leaf(expected, actual)
+        }
+    })
+}
+
+fn match_combined(clauses: &[(&str, &Value)], event: &Object, branches_left: &mut usize) -> bool {
+    if let Some(index) = clauses.iter().position(|(key, _)| *key == "$or") {
+        let mut combined = clauses.to_vec();
+        let (_, branches) = combined.swap_remove(index);
+        let size = combined.len();
+        return branches
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .any(|branch| {
+                if *branches_left == 0 {
+                    return false;
+                }
+                *branches_left -= 1;
+                combined.truncate(size);
+                combined.extend(branch.iter().map(|(key, value)| (key.as_str(), value)));
+                match_combined(&combined, event, branches_left)
+            });
+    }
+    let mut fields = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for &(key, expected) in clauses {
+        if let Some((head, tail)) = key.split_once('.') {
+            fields.entry(head).or_default().push((tail, expected));
+        } else if let Some(object) = expected.as_object() {
+            fields
+                .entry(key)
+                .or_default()
+                .extend(object.iter().map(|(key, value)| (key.as_str(), value)));
+        } else if !match_leaf(expected, event.get(key)) {
+            return false;
+        }
+    }
+    fields
+        .into_iter()
+        .all(|(key, clauses)| match_child(&clauses, event.get(key)))
+}
+
+fn match_child(clauses: &[(&str, &Value)], actual: Option<&Value>) -> bool {
+    match actual {
+        Some(Value::Array(items)) if !items.is_empty() => {
+            items.iter().any(|item| match_child(clauses, Some(item)))
+        }
+        Some(Value::Object(object)) => match_combined(clauses, object, &mut 2048),
+        _ => match_combined(clauses, &Object::new(), &mut 2048),
+    }
+}
+
+fn match_leaf(expected: &Value, actual: Option<&Value>) -> bool {
+    expected
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|term| matches_term(term, actual, true))
+}
+
+fn has_leaf(value: &Value) -> bool {
+    match value {
+        Value::Object(_) => false,
+        Value::Array(items) => items.iter().any(has_leaf),
+        _ => true,
+    }
+}
+
+fn matches_term(term: &Value, actual: Option<&Value>, aws_parity: bool) -> bool {
     if let Some(exists) = term.get("exists").and_then(Value::as_bool) {
-        let present = actual.is_some_and(|value| match value {
-            Value::Object(_) => false,
-            Value::Array(items) => !items.is_empty(),
-            _ => true,
-        });
+        let present = if aws_parity {
+            actual.is_some_and(has_leaf)
+        } else {
+            actual.is_some()
+        };
         return present == exists;
     }
     let Some(value) = actual else { return false };
     if let Some(items) = value.as_array() {
-        return items.iter().any(|item| matches_term(term, Some(item)));
+        return items
+            .iter()
+            .any(|item| matches_term(term, Some(item), aws_parity));
     }
     if scalar(term) {
         return term == value;
@@ -388,6 +516,38 @@ mod tests {
     use serde_json::{from_str, json};
 
     #[test]
+    fn dotted_aliases_keep_nested_values_and_respect_array_membership() {
+        let event = json!({"detail": {"a": {"b": "nested"}, "a.b": "literal"}});
+        for pattern in [
+            json!({"detail": {"a": {"b": ["nested"]}}}),
+            json!({"detail.a.b": ["literal"]}),
+            json!({"detail": {"a": {"b": ["literal"]}}}),
+        ] {
+            assert!(matches(&pattern, &event));
+        }
+        assert!(matches(
+            &json!({"a.b": ["literal"]}),
+            &json!({"a": 1, "a.b": "literal"})
+        ));
+        let pattern = json!({"detail.items.a": [1], "$or": [
+            {"detail": {"items": {"b": [2]}}}, {"source": ["unrelated"]}
+        ]});
+        assert!(!matches(
+            &pattern,
+            &json!({"detail": {"items": [{"a": 1}, {"b": 2}]}})
+        ));
+        assert!(matches(
+            &pattern,
+            &json!({"detail": {"items": [{"a": 1, "b": 2}]}})
+        ));
+        let oversized = json!({
+            "detail.a": {"$or": (0..32).map(|n| json!({"x": [n]})).collect::<Vec<_>>()},
+            "detail.b": {"$or": (0..32).map(|n| json!({"y": [n]})).collect::<Vec<_>>()}
+        });
+        assert!(validate(&oversized).is_err());
+    }
+
+    #[test]
     fn dotted_keys_follow_the_recorded_aws_verdicts() {
         let x = json!({"detail":{"a":{"b":"x"}}});
         let y = json!({"detail":{"a":{"b":"y"}}});
@@ -429,12 +589,32 @@ mod tests {
     }
 
     #[test]
+    fn dotted_and_nested_exists_agree_when_ancestors_have_no_leaf() {
+        for exists in [true, false] {
+            let dotted = json!({"detail.order.customer":[{"exists":exists}]});
+            let nested = json!({"detail":{"order":{"customer":[{"exists":exists}]}}});
+            for event in [
+                json!({"detail":{}}),
+                json!({"detail":{"order":[]}}),
+                json!({"detail":{"order":"text"}}),
+                json!({"detail":{"order":[{}]}}),
+            ] {
+                assert_eq!(matches(&dotted, &event), !exists, "{event}");
+                assert_eq!(matches(&nested, &event), !exists, "{event}");
+            }
+        }
+    }
+
+    #[test]
     fn exists_uses_only_present_leaves() {
         for (detail, present) in [
             (json!({}), false),
             (json!({"items":{}}), false),
             (json!({"items":{"k":"v"}}), false),
             (json!({"items":[]}), false),
+            (json!({"items":[{"k":"v"}]}), false),
+            (json!({"items":[[]]}), false),
+            (json!({"items":[[],null]}), true),
             (json!({"items":[1]}), true),
             (json!({"items":null}), true),
         ] {

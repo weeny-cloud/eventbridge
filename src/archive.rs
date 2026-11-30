@@ -258,7 +258,7 @@ fn conflict(message: &str) -> Answer {
     Answer::error(400, "IllegalStatusException", message)
 }
 
-pub fn write(tx: &Transaction<'_>, operation: Mutation) -> Result<Answer> {
+pub fn write(tx: &Transaction<'_>, operation: Mutation, aws_parity: bool) -> Result<Answer> {
     match operation {
         Mutation::Create(a) => {
             if !catalog::has_bus(tx, &a.bus)? {
@@ -359,31 +359,43 @@ pub fn write(tx: &Transaction<'_>, operation: Mutation) -> Result<Answer> {
             }
             replay.cutoff = seq;
             replay.keep_after = keep_after(days, time);
-            if tx.execute("INSERT OR IGNORE INTO replays(name,archive,state,started,request) VALUES (?1,?2,'STARTING',?3,?4)",
-                params![name,archive,time,serde_json::to_string(&replay)?])? == 0 {
+            let state = if aws_parity { "STARTING" } else { "RUNNING" };
+            if tx.execute("INSERT OR IGNORE INTO replays(name,archive,state,started,request) VALUES (?1,?2,?3,?4,?5)",
+                params![name,archive,state,time,serde_json::to_string(&replay)?])? == 0 {
                 return Ok(Answer::error(400,"ResourceAlreadyExistsException","Replay already exists"));
             }
             Ok(Answer::ok(
-                json!({"ReplayArn":replay.arn,"State":"STARTING","ReplayStartTime":seconds(time)}),
+                json!({"ReplayArn":replay.arn,"State":state,"ReplayStartTime":seconds(time)}),
             ))
         }
-        Mutation::Cancel { name, time: _ } => {
+        Mutation::Cancel { name, time } => {
             let found = replay_doc(tx, &name)?;
             let Some(doc) = found else {
                 return Ok(Answer::missing());
             };
+            if !aws_parity {
+                if tx.execute(
+                    "UPDATE replays SET state='CANCELLED',ended=?2 WHERE name=?1 AND state='RUNNING'",
+                    params![name,time],
+                )? == 0 && doc["State"] != "CANCELLED" {
+                    return Ok(conflict("Replay has already completed"));
+                }
+                return Ok(Answer::ok(
+                    json!({"ReplayArn":doc["ReplayArn"],"State":"CANCELLED"}),
+                ));
+            }
             if tx.execute(
                 "UPDATE replays SET state='CANCELLING' WHERE name=?1 AND state IN ('STARTING','RUNNING')",
                 [&name],
             )? == 0
             {
-                return Ok(conflict("Replay has already completed"));
+                return Ok(conflict(&format!("Replay {name} is not in a valid state for this operation.")));
             }
             Ok(Answer::ok(
                 json!({"ReplayArn":doc["ReplayArn"],"State":"CANCELLING"}),
             ))
         }
-        Mutation::Tick(time) => tick(tx, time),
+        Mutation::Tick(time) => tick(tx, time, aws_parity),
     }
 }
 
@@ -395,6 +407,7 @@ pub fn capture(
     events: &[Event],
     time: i64,
     forwarded: bool,
+    aws_parity: bool,
 ) -> Result<()> {
     let mut stmt =
         tx.prepare_cached("SELECT name,pattern FROM archives WHERE bus=?1 ORDER BY name")?;
@@ -419,7 +432,7 @@ pub fn capture(
         tx.prepare_cached("UPDATE archives SET seq=seq+1 WHERE name=?1 RETURNING seq")?;
     let mut insert = tx.prepare_cached("INSERT INTO archive_events VALUES(?1,?2,?3,?4,?5,?6)")?;
     for (id, raw) in events {
-        let event = store::decode_event(raw.get())?;
+        let mut event = store::decode_event(raw.get())?;
         if event.get("replay-name").is_some() {
             continue;
         }
@@ -427,10 +440,13 @@ pub fn capture(
             .as_str()
             .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
             .map_or(time, |value| value.timestamp_millis());
+        if aws_parity && archives.iter().any(|(_, filter)| filter.is_some()) {
+            pattern::prepare(&mut event);
+        }
         for (name, filter) in &archives {
             if filter
                 .as_ref()
-                .is_some_and(|filter| !pattern::matches(filter, &event))
+                .is_some_and(|filter| !pattern::matches_prepared(filter, &event, aws_parity))
             {
                 continue;
             }
@@ -574,15 +590,17 @@ fn prune(tx: &Transaction<'_>, name: &str, time: i64) -> Result<()> {
     Ok(())
 }
 
-fn tick(tx: &Transaction<'_>, time: i64) -> Result<Answer> {
-    tx.execute(
-        "UPDATE replays SET state='CANCELLED',ended=?1 WHERE state='CANCELLING'",
-        [time],
-    )?;
-    tx.execute(
-        "UPDATE replays SET state='RUNNING' WHERE state='STARTING'",
-        [],
-    )?;
+fn tick(tx: &Transaction<'_>, time: i64, aws_parity: bool) -> Result<Answer> {
+    if aws_parity {
+        tx.execute(
+            "UPDATE replays SET state='CANCELLED',ended=?1 WHERE state='CANCELLING'",
+            [time],
+        )?;
+        tx.execute(
+            "UPDATE replays SET state='RUNNING' WHERE state='STARTING'",
+            [],
+        )?;
+    }
     let (mut ready, mut moved) = (false, false);
     let mut jobs = tx.prepare("SELECT name,archive,last_time,last_seq,request FROM replays WHERE state='RUNNING' ORDER BY started,name")?;
     let mut jobs = jobs.query([])?;
@@ -635,6 +653,7 @@ fn tick(tx: &Transaction<'_>, time: i64) -> Result<Answer> {
                 time,
                 &replay.destination.filter_arns,
                 !forwarded,
+                aws_parity,
             )?;
             tx.execute(
                 "UPDATE replays SET last_time=?2,last_seq=?3 WHERE name=?1",
@@ -694,7 +713,9 @@ pub async fn run(engine: Engine) {
             last_maintenance = time;
         }
         if pending {
-            engine.write(Command::Archive(Mutation::Tick(time))).await;
+            engine
+                .write(Command::ArchiveAws(Mutation::Tick(time)))
+                .await;
         }
     }
 }
@@ -702,6 +723,43 @@ pub async fn run(engine: Engine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_replay_cancellation_allows_immediate_archive_delete() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(store::SCHEMA)?;
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO archives VALUES ('history','archive/history','source','bus/source',NULL,NULL,0,0,0)",[])?;
+        let commands = [
+            json!({"Archive":{"Start":{
+                "name":"run","time":100,"archive":"history",
+                "replay":{"arn":"replay/run","source":"archive/history","bus":"source","destination":{"Arn":"bus/source","FilterArns":[]},
+                    "description":null,"from":0,"through":100,"cutoff":0,"keep_after":0}
+            }}}),
+            json!({"Archive":{"Cancel":{"name":"run","time":101}}}),
+            json!({"Archive":{"Delete":"history"}}),
+        ];
+        let deserialize =
+            |value: Value| -> Result<Command> { store::decode(&serde_json::to_vec(&value)?) };
+        let [start, cancel, delete] = commands;
+        assert_eq!(
+            store::apply(&tx, deserialize(start)?)?.into_answer().body["State"],
+            "RUNNING"
+        );
+        assert_eq!(
+            store::apply(&tx, deserialize(cancel)?)?.into_answer().body["State"],
+            "CANCELLED"
+        );
+        assert_eq!(
+            store::apply(&tx, deserialize(delete)?)?
+                .into_answer()
+                .status,
+            200
+        );
+        assert!(archive_doc(&tx, "history", 102)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn replay_cursor_is_durable_and_expired_entries_stay_expired() -> Result<()> {
@@ -744,7 +802,7 @@ mod tests {
             "INSERT INTO archive_events VALUES ('history',5,'5',15,?1,0)",
             [time],
         )?;
-        tick(&tx, time)?;
+        tick(&tx, time, true)?;
         assert_eq!(
             replay_doc(&tx, "run")?.unwrap()["EventLastReplayedTime"],
             0.020
@@ -755,9 +813,10 @@ mod tests {
                 name: "run".into(),
                 time,
             },
+            true,
         )?;
         assert_eq!(status.body["State"], "CANCELLING");
-        tick(&tx, time + 1)?;
+        tick(&tx, time + 1, true)?;
         let replay_count: i64 = tx.query_row(
             "SELECT count(*) FROM events WHERE json_extract(event,'$.replay-name')='run'",
             [],
@@ -773,6 +832,7 @@ mod tests {
                 days: Some(0),
                 time,
             },
+            true,
         )?;
         assert_eq!(response.status, 200);
         assert_eq!(archive_doc(&tx, "history", time)?.unwrap()["EventCount"], 4);
