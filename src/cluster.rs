@@ -37,7 +37,7 @@ pub struct Engine {
 impl Engine {
     pub async fn write(&self, command: Command) -> Answer {
         let answer = match (&self.cluster, command) {
-            (Some(c), Command::PublishAws(batch)) => {
+            (Some(c), Command::PublishAwsV2(batch)) => {
                 tokio::time::timeout(Duration::from_secs(4), c.publisher.submit(&c.raft, batch))
                     .await
                     .unwrap_or_else(|_| Answer::unavailable())

@@ -2,7 +2,7 @@ use crate::{
     catalog::{self, Page},
     cluster::Engine,
     model::{Config, event_time, name_valid, now},
-    pattern,
+    pattern::{self, MatchMode},
     store::{self, Answer, Command},
 };
 use anyhow::Result;
@@ -258,7 +258,8 @@ fn conflict(message: &str) -> Answer {
     Answer::error(400, "IllegalStatusException", message)
 }
 
-pub fn write(tx: &Transaction<'_>, operation: Mutation, aws_parity: bool) -> Result<Answer> {
+pub fn write(tx: &Transaction<'_>, operation: Mutation, mode: MatchMode) -> Result<Answer> {
+    let aws_parity = mode.uses_aws_paths();
     match operation {
         Mutation::Create(a) => {
             if !catalog::has_bus(tx, &a.bus)? {
@@ -395,7 +396,7 @@ pub fn write(tx: &Transaction<'_>, operation: Mutation, aws_parity: bool) -> Res
                 json!({"ReplayArn":doc["ReplayArn"],"State":"CANCELLING"}),
             ))
         }
-        Mutation::Tick(time) => tick(tx, time, aws_parity),
+        Mutation::Tick(time) => tick(tx, time, mode),
     }
 }
 
@@ -407,7 +408,7 @@ pub fn capture(
     events: &[Event],
     time: i64,
     forwarded: bool,
-    aws_parity: bool,
+    mode: MatchMode,
 ) -> Result<()> {
     let mut stmt =
         tx.prepare_cached("SELECT name,pattern FROM archives WHERE bus=?1 ORDER BY name")?;
@@ -440,13 +441,13 @@ pub fn capture(
             .as_str()
             .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
             .map_or(time, |value| value.timestamp_millis());
-        if aws_parity && archives.iter().any(|(_, filter)| filter.is_some()) {
+        if mode.uses_aws_paths() && archives.iter().any(|(_, filter)| filter.is_some()) {
             pattern::prepare(&mut event);
         }
         for (name, filter) in &archives {
             if filter
                 .as_ref()
-                .is_some_and(|filter| !pattern::matches_prepared(filter, &event, aws_parity))
+                .is_some_and(|filter| !pattern::matches_prepared(filter, &event, mode))
             {
                 continue;
             }
@@ -590,8 +591,8 @@ fn prune(tx: &Transaction<'_>, name: &str, time: i64) -> Result<()> {
     Ok(())
 }
 
-fn tick(tx: &Transaction<'_>, time: i64, aws_parity: bool) -> Result<Answer> {
-    if aws_parity {
+fn tick(tx: &Transaction<'_>, time: i64, mode: MatchMode) -> Result<Answer> {
+    if mode.uses_aws_paths() {
         tx.execute(
             "UPDATE replays SET state='CANCELLED',ended=?1 WHERE state='CANCELLING'",
             [time],
@@ -653,7 +654,7 @@ fn tick(tx: &Transaction<'_>, time: i64, aws_parity: bool) -> Result<Answer> {
                 time,
                 &replay.destination.filter_arns,
                 !forwarded,
-                aws_parity,
+                mode,
             )?;
             tx.execute(
                 "UPDATE replays SET last_time=?2,last_seq=?3 WHERE name=?1",
@@ -714,7 +715,7 @@ pub async fn run(engine: Engine) {
         }
         if pending {
             engine
-                .write(Command::ArchiveAws(Mutation::Tick(time)))
+                .write(Command::ArchiveAwsV2(Mutation::Tick(time)))
                 .await;
         }
     }
@@ -802,7 +803,7 @@ mod tests {
             "INSERT INTO archive_events VALUES ('history',5,'5',15,?1,0)",
             [time],
         )?;
-        tick(&tx, time, true)?;
+        tick(&tx, time, MatchMode::AwsNumeric)?;
         assert_eq!(
             replay_doc(&tx, "run")?.unwrap()["EventLastReplayedTime"],
             0.020
@@ -813,10 +814,10 @@ mod tests {
                 name: "run".into(),
                 time,
             },
-            true,
+            MatchMode::AwsNumeric,
         )?;
         assert_eq!(status.body["State"], "CANCELLING");
-        tick(&tx, time + 1, true)?;
+        tick(&tx, time + 1, MatchMode::AwsNumeric)?;
         let replay_count: i64 = tx.query_row(
             "SELECT count(*) FROM events WHERE json_extract(event,'$.replay-name')='run'",
             [],
@@ -832,7 +833,7 @@ mod tests {
                 days: Some(0),
                 time,
             },
-            true,
+            MatchMode::AwsNumeric,
         )?;
         assert_eq!(response.status, 200);
         assert_eq!(archive_doc(&tx, "history", time)?.unwrap()["EventCount"], 4);

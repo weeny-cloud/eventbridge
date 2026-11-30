@@ -126,6 +126,9 @@ def run(args, folder):
         listings = events.list_archives(EventSourceArn=bus_arn("middle"), Limit=1)
         subsequent = events.list_archives(EventSourceArn=bus_arn("middle"), Limit=1, NextToken=listings["NextToken"])
         assert {v["ArchiveName"] for v in listings["Archives"] + subsequent["Archives"]} == {"empty", "local"}
+        assert {v["ArchiveName"] for v in events.list_archives(State="ENABLED")["Archives"]} == {"empty", "local"}
+        assert error_code(lambda: events.list_archives(State="enabled")) == "ValidationException"
+        assert error_code(lambda: events.list_archives(State="ENABLED", NamePrefix="local")) == "ValidationException"
 
         publisher = boto3.client("events", endpoint_url=current.endpoint, region_name=REGION,
                                  aws_access_key_id="portable-publisher",
@@ -173,7 +176,10 @@ def run(args, folder):
         successor = leader([node for node in nodes if node is not current])
         events = successor.client
         eventual(lambda: events.describe_replay(ReplayName="filtered")["State"] == "COMPLETED")
-        assert events.list_replays(State="COMPLETED", EventSourceArn=archive)["Replays"][0]["ReplayName"] == "filtered"
+        assert events.list_replays(State="COMPLETED")["Replays"][0]["ReplayName"] == "filtered"
+        assert events.list_replays(EventSourceArn=archive)["Replays"][0]["ReplayName"] == "filtered"
+        assert error_code(lambda: events.list_replays(State="COMPLETED", EventSourceArn=archive)) == "ValidationException"
+        assert error_code(lambda: events.list_replays(State="completed")) == "ValidationException"
         assert json.loads(collect(queue.client, output[0], 1)[0]["Body"]) == expected
         assert not queue.client.receive_message(QueueUrl=secondary[0], WaitTimeSeconds=1).get("Messages")
         assert events.describe_archive(ArchiveName="local")["EventCount"] == 1
