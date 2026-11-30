@@ -40,6 +40,17 @@ The leader batches completed attempts and new leases in one Raft entry. A commit
 
 The optimized binary reads earlier stores, snapshots and logs. Upgrading from the initial PR build requires a coordinated voter restart because the new dispatch entry has a new wire format. Take an application backup before upgrading and restart all voters on the new binary before resuming traffic. Use a fresh restore from the pre-upgrade backup for rollback to that earlier binary.
 
+New publishes receive time-ordered UUIDv7 event IDs. The timestamp in the ID records its generation time. The envelope's `time` field still follows the supplied event time. Earlier UUIDv4 IDs remain readable, including on retry and restore.
+
+The current lease and the successful terminal receipt contain the fields the signed ledger needs for their corresponding attempts. SQLite stores separate history rows for prior tries, failures, uncertain sends and timestamp exceptions. The signed API, Raft snapshots and logical backups expose the complete history. Portable backups materialize the rows and can require more space than the compact application tables.
+
+To roll a compact store back to the preceding dispatch build (`d0dba87`), use the current binary's logical backup and the documented fresh restore. For an in-place downgrade, stop traffic and all voters, then run the following transaction against **each stopped voter database** before restarting the preceding binary. This transaction materializes inferred attempts and preserves the local Raft journal. It also works for a stopped standalone store. Earlier builds that predate the dispatch log command require the separate rollback procedure above.
+
+```sh
+sqlite3 /var/lib/weeny-eventbridge/eventbridge.sqlite \
+  'PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; BEGIN IMMEDIATE; INSERT INTO attempts SELECT * FROM implicit_attempts; COMMIT;'
+```
+
 The age limit starts when the bus receives the event, independent of the published `Time` field. Defaults are 24 hours and 185 retries after the first attempt. Transient errors back off from about one second to about one minute plus jitter. Permanent rejection or exhausted retries route to the configured DLQ. DLQ delivery has its own 24-hour window and 12 attempts. If the DLQ also fails, `dead_letter_failed` remains visible. A single destination occupies at most half of the configured delivery concurrency. During downtime, accepted events remain queued and age continues to elapse. Expired work routes to its DLQ or records `expired`.
 
 Changing, disabling, or removing a rule or target affects future publishes. The captured target definition and rendered input for pending work follow the original event and configuration at acceptance. The operator's URL and credential binding resolves by ARN at send time. Rotate credentials consistently on all nodes. Assign a new ARN when changing the logical destination. Removing a binding causes its pending sends to fail permanently. Event bodies and delivery history are retained indefinitely in this release. Size disks, backup space and Raft snapshot memory for that history. Use a filesystem with reliable locking and fsync.

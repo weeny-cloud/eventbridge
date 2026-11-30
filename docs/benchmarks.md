@@ -63,3 +63,5 @@ For the emulator fixtures, pass the extracted Linux executable of each pinned im
 [Measured ARM64 LinuxKit results, exact versions and raw data](../bench/results/README.md)
 
 [JetStream source comparison, optimized implementation, native and host-backed measurements](../bench/results/performance-pass.md)
+
+[Ledger write amplification, native publish latency and cross-version recovery](../bench/results/ledger-write-pass.md)
