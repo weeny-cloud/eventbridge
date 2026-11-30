@@ -104,7 +104,7 @@ pub struct Page {
 }
 
 impl Page {
-    fn answer(self, key: &str, rows: Vec<(String, Value)>) -> Answer {
+    pub fn answer(self, key: &str, rows: Vec<(String, Value)>) -> Answer {
         let mut answer = json!({key:rows.iter().take(self.limit).map(|(_, item)| item.clone()).collect::<Vec<_>>()});
         if rows.len() > self.limit {
             answer["NextToken"] = json!(format!("{}.{}", self.scope, rows[self.limit - 1].0));
@@ -112,7 +112,7 @@ impl Page {
         Answer::ok(answer)
     }
 
-    fn fetch(&self) -> usize {
+    pub fn fetch(&self) -> usize {
         self.limit + 1
     }
 }
@@ -190,6 +190,14 @@ pub fn write(tx: &Transaction<'_>, mutation: Mutation) -> Result<Answer> {
             )?;
             if rules {
                 return Ok(Answer::invalid("Remove all rules before deleting a bus"));
+            }
+            let archived: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM archives WHERE bus=?1)",
+                [&name],
+                |r| r.get(0),
+            )?;
+            if archived {
+                return Ok(Answer::invalid("Remove all archives before deleting a bus"));
             }
             tx.execute("DELETE FROM buses WHERE name=?1", [&name])?;
             Ok(empty())
@@ -283,6 +291,25 @@ fn put_targets(
     if !has_rule(tx, bus, rule)? {
         return Ok(Answer::missing());
     }
+    let entries = entries
+        .into_iter()
+        .map(|mut entry| -> Result<_> {
+            if let Ok(target) = &entry.target
+                && target.arn.starts_with("arn:aws:events:")
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM buses WHERE arn=?1)",
+                    [&target.arn],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                entry.target = Err(EntryError::new(
+                    "ResourceNotFoundException",
+                    "Destination event bus does not exist",
+                ));
+            }
+            Ok(entry)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut stmt = tx.prepare_cached("SELECT id FROM targets WHERE bus=?1 AND rule=?2")?;
     let mut existing = stmt
         .query_map(params![bus, rule], |r| r.get::<_, String>(0))?

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -16,7 +17,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Database(Arc<Mutex<Connection>>);
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS raft_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, entry BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS buses (
@@ -69,7 +70,10 @@ pub const SNAPSHOT_TABLES: &[(&str, &str)] = &[
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_schema(path, &format!("{SCHEMA} {}", attempt_views()))
+        Self::open_with_schema(
+            path,
+            &format!("{SCHEMA} {} {}", crate::archive::SCHEMA, attempt_views()),
+        )
     }
 
     pub fn open_with_schema(path: &Path, schema: &str) -> Result<Self> {
@@ -199,7 +203,7 @@ impl Database {
         db.execute("ATTACH DATABASE ?1 AS source", [&backup])?;
         let restored = (|| {
             let tx = db.transaction()?;
-            for (table, _) in SNAPSHOT_TABLES {
+            for (table, _) in SNAPSHOT_TABLES.iter().chain(crate::archive::TABLES) {
                 let existing: u64 =
                     tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
                 ensure!(existing == 0, "restore requires a new data directory");
@@ -209,7 +213,11 @@ impl Database {
                     tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
                 ensure!(existing == 0, "restore requires a new data directory");
             }
-            for (table, _) in SNAPSHOT_TABLES {
+            for (table, _) in SNAPSHOT_TABLES.iter().chain(crate::archive::TABLES) {
+                if crate::archive::TABLES.iter().any(|(name,_)| name == table)
+                    && !tx.query_row("SELECT EXISTS(SELECT 1 FROM source.sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get::<_,bool>(0))? {
+                    continue;
+                }
                 tx.execute(
                     &format!("INSERT INTO {table} SELECT * FROM source.{table}"),
                     [],
@@ -273,6 +281,7 @@ impl Answer {
 #[derive(Deserialize, Serialize)]
 pub enum Command {
     Catalog(catalog::Mutation),
+    Archive(crate::archive::Mutation),
     Publish(PublishBatch),
     PublishGroup(Vec<PublishBatch>),
     Claim {
@@ -295,6 +304,7 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Catalog(_) => "Catalog",
+            Self::Archive(_) => "Archive",
             Self::Publish(_) => "Publish",
             Self::PublishGroup(_) => "PublishGroup",
             Self::Claim { .. } => "Claim",
@@ -361,7 +371,7 @@ impl Applied {
 
 // Ingress already validates each Detail as a standalone JSON object. Keep the
 // same depth budget when reading that value inside its stored envelope.
-fn decode_event(raw: &str) -> serde_json::Result<Value> {
+pub fn decode_event(raw: &str) -> serde_json::Result<Value> {
     match serde_json::from_str(raw) {
         Ok(event) => Ok(event),
         Err(_) => {
@@ -379,6 +389,7 @@ fn decode_event(raw: &str) -> serde_json::Result<Value> {
 pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Applied> {
     match command {
         Command::Catalog(mutation) => catalog::write(tx, mutation).map(Applied::Api),
+        Command::Archive(mutation) => crate::archive::write(tx, mutation).map(Applied::Api),
         Command::Publish(batch) => publish(tx, batch.time, batch.entries).map(Applied::Api),
         Command::PublishGroup(batches) => {
             let answers = batches
@@ -436,6 +447,24 @@ fn publish(
             }
         }
     }
+    for (bus, events) in buses {
+        crate::archive::capture(tx, &bus, &events, time, false)?;
+        delivery_ready |= route(tx, &bus, events, time, &[], true)?;
+    }
+    let mut answer = Answer::ok(json!({"Entries":responses,"FailedEntryCount":failures}));
+    answer.delivery_ready = delivery_ready;
+    Ok(answer)
+}
+
+pub fn route(
+    tx: &Transaction<'_>,
+    bus: &str,
+    events: Vec<crate::archive::Event>,
+    time: i64,
+    filter: &[String],
+    allow_forward: bool,
+) -> Result<bool> {
+    let mut delivery_ready = false;
     let mut active_rules = tx.prepare_cached(
         "SELECT arn,name,pattern FROM rules WHERE bus=?1 AND enabled=1 ORDER BY name",
     )?;
@@ -445,63 +474,66 @@ fn publish(
         "INSERT INTO deliveries(id,event_id,rule_arn,accepted,target,destination,available)
         VALUES(?1,?2,?3,?4,?5,?6,?4)",
     )?;
-    for (bus, events) in buses {
-        let mut rules = active_rules
-            .query_map([&bus], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .peekable();
-        if rules.peek().is_none() {
+
+    let mut rules = active_rules
+        .query_map([bus], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .peekable();
+    if rules.peek().is_none() {
+        return Ok(false);
+    }
+    let events = events
+        .into_iter()
+        .map(|(id, event)| Ok((id, decode_event(event.get())?)))
+        .collect::<Result<Vec<_>>>()?;
+    for rule in rules {
+        let (rule_arn, rule_name, pattern) = rule?;
+        if !filter.is_empty() && !filter.contains(&rule_arn) {
             continue;
         }
-        let events = events
-            .into_iter()
-            .map(|(id, event)| Ok((id, decode_event(event.get())?)))
-            .collect::<Result<Vec<_>>>()?;
-        for rule in rules {
-            let (rule_arn, rule_name, pattern) = rule?;
-            let pattern: Value = serde_json::from_str(&pattern)?;
-            let matches: Vec<_> = events
-                .iter()
-                .filter(|(_, event)| pattern::matches(&pattern, event))
-                .collect();
-            if matches.is_empty() {
+        let pattern: Value = serde_json::from_str(&pattern)?;
+        let matches: Vec<_> = events
+            .iter()
+            .filter(|(_, event)| pattern::matches(&pattern, event))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        let mut rows = targets.query(params![bus, rule_name])?;
+        while let Some(row) = rows.next()? {
+            let target_id: String = row.get(0)?;
+            let destination: String = row.get(1)?;
+            let target: String = row.get(2)?;
+            if !allow_forward && destination.starts_with("arn:aws:events:") {
                 continue;
             }
-            let mut rows = targets.query(params![bus, rule_name])?;
-            while let Some(row) = rows.next()? {
-                let target_id: String = row.get(0)?;
-                let destination: String = row.get(1)?;
-                let target: String = row.get(2)?;
-                for (id, _) in &matches {
-                    let delivery_id =
-                        auth::digest(format!("{id}\0{rule_arn}\0{target_id}").as_bytes());
-                    delivery_ready = true;
-                    insert_delivery.execute(params![
-                        delivery_id,
-                        id,
-                        rule_arn,
-                        time,
-                        target,
-                        destination
-                    ])?;
-                }
+            for (id, _) in &matches {
+                let delivery_id = auth::digest(format!("{id}\0{rule_arn}\0{target_id}").as_bytes());
+                delivery_ready = true;
+                insert_delivery.execute(params![
+                    delivery_id,
+                    id,
+                    rule_arn,
+                    time,
+                    target,
+                    destination
+                ])?;
             }
         }
     }
-    let mut answer = Answer::ok(json!({"Entries":responses,"FailedEntryCount":failures}));
-    answer.delivery_ready = delivery_ready;
-    Ok(answer)
+    Ok(delivery_ready)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Work {
     pub id: String,
     pub event_id: String,
+    pub accepted: i64,
     pub rule_arn: String,
     pub event: Value,
     pub target: Target,
@@ -527,6 +559,7 @@ pub enum DeliveryResult {
     Retry { error: String, uncertain: bool },
     Reject { error: String },
     Expired,
+    Forward { bus: String },
 }
 
 struct Delivery {
@@ -710,6 +743,7 @@ fn claim(
         work.push(Work {
             id: run.id,
             event_id: run.event_id,
+            accepted: run.accepted,
             rule_arn: run.rule_arn,
             event: decode_event(&body)?,
             target: run.target,
@@ -758,7 +792,58 @@ fn record_attempt(
     Ok(())
 }
 
-fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
+pub fn derived_id(scope: &str, id: &str) -> String {
+    let hash = Sha256::digest(format!("{scope}\0{id}").as_bytes());
+    let bytes: [u8; 16] = hash[..16].try_into().expect("SHA-256 is 32 bytes");
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+fn forward(
+    tx: &Transaction<'_>,
+    id: &str,
+    attempt: u32,
+    bus: &str,
+    time: i64,
+) -> Result<Option<String>> {
+    let source: Option<(String, String)> = tx
+        .query_row(
+            "SELECT e.event,e.bus FROM deliveries d JOIN events e ON e.id=d.event_id
+         WHERE d.id=?1 AND d.attempts=?2 AND d.lease=1 AND d.phase=0 AND d.outcome IS NULL",
+            params![id, attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((body, source_bus)) = source else {
+        return Ok(None);
+    };
+    if source_bus == bus || !catalog::has_bus(tx, bus)? {
+        return Ok(None);
+    }
+    let new_id = derived_id("forward", id);
+    let mut event = decode_event(&body)?;
+    event["id"] = json!(new_id);
+    let raw = serde_json::value::to_raw_value(&event)?;
+    tx.execute(
+        "INSERT INTO events VALUES(?1,?2,?3,?4)",
+        params![new_id, bus, time, raw.get()],
+    )?;
+    let events = vec![(new_id.clone(), raw)];
+    crate::archive::capture(tx, bus, &events, time, true)?;
+    route(tx, bus, events, time, &[], false)?;
+    Ok(Some(new_id))
+}
+
+fn complete(tx: &Transaction<'_>, mut report: CompletionReport) -> Result<()> {
+    if let DeliveryResult::Forward { bus } = &report.result {
+        report.result = match forward(tx, &report.id, report.attempt, bus, report.time)? {
+            Some(message_id) => DeliveryResult::Accepted { message_id },
+            None => DeliveryResult::Reject {
+                error: "Local event bus no longer exists".into(),
+            },
+        };
+    }
     if let DeliveryResult::Accepted { message_id } = &report.result {
         let updated = tx
             .prepare_cached(
@@ -800,7 +885,7 @@ fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
         params![report.id,report.attempt], read_delivery).optional()?;
     let Some(run) = run else { return Ok(()) };
     let (outcome, error) = match &report.result {
-        DeliveryResult::Accepted { .. } => unreachable!(),
+        DeliveryResult::Accepted { .. } | DeliveryResult::Forward { .. } => unreachable!(),
         DeliveryResult::Retry { error, uncertain } => (
             if *uncertain { "unknown" } else { "retryable" },
             Some(error.as_str()),
@@ -821,7 +906,7 @@ fn complete(tx: &Transaction<'_>, report: CompletionReport) -> Result<()> {
         },
     )?;
     match &report.result {
-        DeliveryResult::Accepted { .. } => unreachable!(),
+        DeliveryResult::Accepted { .. } | DeliveryResult::Forward { .. } => unreachable!(),
         DeliveryResult::Retry { error, .. }
             if run.phase_attempts < run.max_attempts() && report.time < run.deadline() =>
         {
@@ -1052,6 +1137,7 @@ mod tests {
     fn grouped_requests_keep_order_timestamps_errors_and_legacy_wire_shape() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(crate::archive::SCHEMA)?;
         let tx = db.transaction()?;
         let legacy = r#"{"Publish":{"time":11,"entries":[{"Ok":{"id":"e1","bus":"b","event":{"id":"e1","detail":{"v":1.0}}}},{"Err":{"ErrorCode":"Invalid","ErrorMessage":"bad"}}]}}"#;
         let Command::Publish(first) = decode::<Command>(legacy.as_bytes())? else {

@@ -116,6 +116,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Parsed<T> {
 enum Operation {
     Write(Command),
     Read(Read),
+    ArchiveRead(crate::archive::Read),
     TestPattern(bool),
 }
 
@@ -129,6 +130,14 @@ impl From<Read> for Operation {
     fn from(read: Read) -> Self {
         Self::Read(read)
     }
+}
+
+fn denied() -> Answer {
+    Answer::error(
+        403,
+        "AccessDeniedException",
+        "Credential grants publishing only",
+    )
 }
 
 async fn rpc(
@@ -149,6 +158,9 @@ async fn rpc(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("AWSEvents."))
         .unwrap_or_default();
+    if principal.publish_buses.is_some() && action != "PutEvents" {
+        return denied();
+    }
     let request = match parse_operation(&app.config, principal, action, &body) {
         Ok(request) => request,
         Err(answer) => return answer,
@@ -162,6 +174,16 @@ async fn rpc(
             app.engine
                 .db
                 .run(move |db| catalog::read(db, read))
+                .await
+                .unwrap_or_else(db_error)
+        }
+        Operation::ArchiveRead(read) => {
+            if !app.engine.ready().await {
+                return Answer::unavailable();
+            }
+            app.engine
+                .db
+                .run(move |db| crate::archive::read(db, read))
                 .await
                 .unwrap_or_else(db_error)
         }
@@ -452,7 +474,7 @@ fn parse_operation(
             let entries = input
                 .entries
                 .into_iter()
-                .map(|value| publish_entry(config, value, time))
+                .map(|value| publish_entry(config, principal, value, time))
                 .collect::<Vec<_>>();
             let total: usize = entries
                 .iter()
@@ -611,7 +633,7 @@ fn parse_operation(
                 let target = serde_json::from_value::<Target>(value)
                     .map_err(|error| EntryError::new("ValidationException", error.to_string()))
                     .and_then(|target| {
-                        target.validate(config, principal).map_err(|error| {
+                        target.validate(config, principal, &bus).map_err(|error| {
                             EntryError::new("ValidationException", error.to_string())
                         })?;
                         Ok(target)
@@ -684,6 +706,97 @@ fn parse_operation(
             resource_arn(&input.arn)?;
             Ok(Read::ListTags { arn: input.arn }.into())
         }
+        "CreateArchive" | "UpdateArchive" => {
+            let input: crate::archive::ArchiveInput = parse(body)?;
+            valid(name_valid(&input.archive_name, 48), "Invalid archive name")?;
+            description(input.description.as_deref())?;
+            if let Some(pattern) = &input.event_pattern {
+                parse_pattern(pattern)?;
+            }
+            let time = now();
+            let mutation = if action == "CreateArchive" {
+                crate::archive::create(config, input, time)?
+            } else {
+                valid(
+                    input.event_source_arn.is_none(),
+                    "Cannot change the source bus of an archive",
+                )?;
+                crate::archive::Mutation::Update {
+                    name: input.archive_name,
+                    description: input.description,
+                    pattern: input.event_pattern,
+                    days: input.retention_days,
+                    time,
+                }
+            };
+            Ok(Operation::Write(Command::Archive(mutation)))
+        }
+        "DescribeArchive" | "DeleteArchive" => {
+            let input: crate::archive::ArchiveKey = parse(body)?;
+            valid(name_valid(&input.archive_name, 48), "Invalid archive name")?;
+            if action == "DescribeArchive" {
+                Ok(Operation::ArchiveRead(crate::archive::Read::Archive(
+                    input.archive_name,
+                )))
+            } else {
+                Ok(Operation::Write(Command::Archive(
+                    crate::archive::Mutation::Delete(input.archive_name),
+                )))
+            }
+        }
+        "StartReplay" => {
+            let input: crate::archive::ReplayInput = parse(body)?;
+            valid(name_valid(&input.replay_name, 64), "Invalid replay name")?;
+            description(input.description.as_deref())?;
+            Ok(Operation::Write(Command::Archive(crate::archive::start(
+                config,
+                input,
+                now(),
+            )?)))
+        }
+        "CancelReplay" | "DescribeReplay" => {
+            let input: crate::archive::ReplayKey = parse(body)?;
+            valid(name_valid(&input.replay_name, 64), "Invalid replay name")?;
+            if action == "DescribeReplay" {
+                Ok(Operation::ArchiveRead(crate::archive::Read::Replay(
+                    input.replay_name,
+                )))
+            } else {
+                Ok(Operation::Write(Command::Archive(
+                    crate::archive::Mutation::Cancel {
+                        name: input.replay_name,
+                        time: now(),
+                    },
+                )))
+            }
+        }
+        "ListArchives" | "ListReplays" => {
+            let input: crate::archive::ListInput = parse(body)?;
+            let prefix = prefix(input.name_prefix, 64)?;
+            let source = input.event_source_arn.unwrap_or_default();
+            let state = input.state.unwrap_or_default();
+            let page = page(
+                &[action, &prefix, &source, &state],
+                input.limit,
+                input.next_token,
+            )?;
+            let read = if action == "ListArchives" {
+                crate::archive::Read::Archives {
+                    prefix,
+                    source,
+                    state,
+                    page,
+                }
+            } else {
+                crate::archive::Read::Replays {
+                    prefix,
+                    source,
+                    state,
+                    page,
+                }
+            };
+            Ok(Operation::ArchiveRead(read))
+        }
         "TestEventPattern" => {
             let input: TestPattern = parse(body)?;
             let pattern = parse_pattern(&input.event_pattern)?;
@@ -715,6 +828,7 @@ fn parse_operation(
 
 fn publish_entry(
     config: &Config,
+    principal: &Principal,
     value: Value,
     time: i64,
 ) -> Result<(PublishEvent, usize), EntryError> {
@@ -738,6 +852,16 @@ fn publish_entry(
     let bus = config
         .local_bus(&input.event_bus_name)
         .ok_or_else(|| invalid("Expected a local event bus name or ARN"))?;
+    if principal
+        .publish_buses
+        .as_ref()
+        .is_some_and(|buses| !buses.contains(&bus))
+    {
+        return Err(EntryError::new(
+            "NotAuthorizedForEventBusException",
+            "Event bus is not granted to this publisher",
+        ));
+    }
     let event_time = model::event_time(
         input
             .time
@@ -776,8 +900,10 @@ async fn deliveries(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Answer {
-    if let Err(answer) = authenticate(&app, Method::GET, &uri, &headers, &[]) {
-        return answer;
+    match authenticate(&app, Method::GET, &uri, &headers, &[]) {
+        Ok(principal) if principal.publish_buses.is_none() => (),
+        Ok(_) => return denied(),
+        Err(answer) => return answer,
     }
     let query = match axum::extract::Query::<HistoryQuery>::try_from_uri(&uri) {
         Ok(query) => query.0,
@@ -818,8 +944,10 @@ async fn event(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Answer {
-    if let Err(answer) = authenticate(&app, Method::GET, &uri, &headers, &[]) {
-        return answer;
+    match authenticate(&app, Method::GET, &uri, &headers, &[]) {
+        Ok(principal) if principal.publish_buses.is_none() => (),
+        Ok(_) => return denied(),
+        Err(answer) => return answer,
     }
     let Ok(id) = Uuid::parse_str(&id) else {
         return Answer::invalid("Invalid event ID");
