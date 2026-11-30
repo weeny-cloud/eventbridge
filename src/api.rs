@@ -445,7 +445,7 @@ fn parse_pattern(raw: &str) -> Parsed<Value> {
     }
     let pattern =
         serde_json::from_str(raw).map_err(|_| invalid("EventPattern must be valid JSON"))?;
-    pattern::validate(&pattern).map_err(invalid)?;
+    pattern::validate(&pattern).map_err(|message| invalid(&message))?;
     Ok(pattern)
 }
 
@@ -770,7 +770,43 @@ fn parse_operation(
         }
         "ListArchives" | "ListReplays" => {
             let input: crate::archive::ListInput = parse(body)?;
-            let prefix = prefix(input.name_prefix, 64)?;
+            let archives = action == "ListArchives";
+            let state_values = if archives {
+                [
+                    "CREATE_FAILED",
+                    "ENABLED",
+                    "UPDATING",
+                    "UPDATE_FAILED",
+                    "CREATING",
+                    "DISABLED",
+                ]
+            } else {
+                [
+                    "STARTING",
+                    "COMPLETED",
+                    "CANCELLING",
+                    "CANCELLED",
+                    "FAILED",
+                    "RUNNING",
+                ]
+            };
+            let prefix = prefix(input.name_prefix, if archives { 48 } else { 64 })?;
+            if let Some(state) = &input.state
+                && !state_values.contains(&state.as_str())
+            {
+                return Err(Answer::invalid(format!(
+                    "1 validation error detected: Value '{state}' at 'state' failed to satisfy constraint: Member must satisfy enum value set: [{}]",
+                    state_values.join(", ")
+                )));
+            }
+            let filters = usize::from(!prefix.is_empty())
+                + usize::from(input.event_source_arn.is_some())
+                + usize::from(input.state.is_some());
+            if filters > 1 {
+                return Err(Answer::invalid(format!(
+                    "At most one filter is allowed for {action}. Use either : State, EventSourceArn, or NamePrefix."
+                )));
+            }
             let source = input.event_source_arn.unwrap_or_default();
             let state = input.state.unwrap_or_default();
             let page = page(
@@ -778,7 +814,7 @@ fn parse_operation(
                 input.limit,
                 input.next_token,
             )?;
-            let read = if action == "ListArchives" {
+            let read = if archives {
                 crate::archive::Read::Archives {
                     prefix,
                     source,

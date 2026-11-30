@@ -1,14 +1,15 @@
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 type Object = Map<String, Value>;
 
-pub fn validate(pattern: &Value) -> Result<(), &'static str> {
+pub fn validate(pattern: &Value) -> Result<(), Cow<'static, str>> {
     let object = pattern
         .as_object()
         .ok_or("EventPattern must be an object")?;
     validate_object(object, 0, &mut 0)?;
     if alternatives(object) > 1000 {
-        return Err("$or may produce at most 1000 pattern combinations");
+        return Err("$or may produce at most 1000 pattern combinations".into());
     }
     Ok(())
 }
@@ -31,14 +32,18 @@ fn alternatives(object: &Object) -> usize {
     })
 }
 
-fn validate_object(object: &Object, depth: usize, nodes: &mut usize) -> Result<(), &'static str> {
+fn validate_object(
+    object: &Object,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<(), Cow<'static, str>> {
     if depth > 32 || object.is_empty() {
-        return Err("Pattern objects must be nonempty and at most 32 levels deep");
+        return Err("Pattern objects must be nonempty and at most 32 levels deep".into());
     }
     for (key, value) in object {
         *nodes += 1;
         if *nodes > 512 {
-            return Err("EventPattern has too many expressions");
+            return Err("EventPattern has too many expressions".into());
         }
         if key == "$or" {
             let branches = value
@@ -56,9 +61,9 @@ fn validate_object(object: &Object, depth: usize, nodes: &mut usize) -> Result<(
             .split('.')
             .any(|part| part.starts_with('$') || part.is_empty())
         {
-            return Err("Unsupported pattern field name");
+            return Err("Unsupported pattern field name".into());
         } else if depth + key.bytes().filter(|b| *b == b'.').count() > 32 {
-            return Err("EventPattern has too many path segments");
+            return Err("EventPattern has too many path segments".into());
         } else if let Some(nested) = value.as_object() {
             validate_object(nested, depth + key.split('.').count(), nodes)?;
         } else {
@@ -74,7 +79,7 @@ fn validate_object(object: &Object, depth: usize, nodes: &mut usize) -> Result<(
     Ok(())
 }
 
-fn validate_term(value: &Value) -> Result<(), &'static str> {
+fn validate_term(value: &Value) -> Result<(), Cow<'static, str>> {
     if scalar(value) {
         return Ok(());
     }
@@ -83,6 +88,21 @@ fn validate_term(value: &Value) -> Result<(), &'static str> {
         .filter(|v| v.len() == 1)
         .ok_or("Expected a scalar or a single pattern operator")?;
     let (op, operand) = object.iter().next().expect("single operator");
+    let numeric_operands = match op.as_str() {
+        "numeric" => operand.as_array().map(Vec::as_slice).unwrap_or_default(),
+        "anything-but" => operand
+            .as_array()
+            .map_or(std::slice::from_ref(operand), Vec::as_slice),
+        _ => &[],
+    };
+    for operand in numeric_operands.iter().filter_map(Value::as_number) {
+        if comparable_number(operand).is_none() {
+            return Err(format!(
+                "Event pattern is not valid. Reason: Cannot compare number : {operand}"
+            )
+            .into());
+        }
+    }
     let valid = match op.as_str() {
         "prefix" | "suffix" => operand.is_string() || case_operand(operand).is_some(),
         "equals-ignore-case" => operand.is_string(),
@@ -104,7 +124,7 @@ fn validate_term(value: &Value) -> Result<(), &'static str> {
             matches!(v.len(), 2 | 4)
                 && v.as_chunks::<2>().0.iter().all(|pair| {
                     matches!(pair[0].as_str(), Some("=" | "<" | "<=" | ">" | ">="))
-                        && pair[1].as_f64().is_some_and(|n| n.abs() <= 5e9)
+                        && pair[1].is_number()
                 })
         }),
         _ => false,
@@ -112,8 +132,46 @@ fn validate_term(value: &Value) -> Result<(), &'static str> {
     if valid {
         Ok(())
     } else {
-        Err("Unsupported pattern operator or invalid operand")
+        Err("Unsupported pattern operator or invalid operand".into())
     }
+}
+
+fn comparable_number(number: &serde_json::Number) -> Option<f64> {
+    let rounded = number.as_f64()?;
+    // Small integer spellings round-trip exactly without decimal normalization.
+    if number
+        .as_i64()
+        .is_some_and(|n| n.unsigned_abs() <= (1 << 53))
+    {
+        return Some(rounded);
+    }
+    // Compare decimal values so exponent notation and trailing zeros are equivalent.
+    // Reject a value whose significant digits would be lost by binary64 rounding.
+    let original = decimal_parts(number.as_str())?;
+    let round_trip = decimal_parts(&format!("{rounded:e}"))?;
+    (original == round_trip).then_some(rounded)
+}
+
+fn decimal_parts(text: &str) -> Option<(bool, String, i64)> {
+    let negative = text.starts_with('-');
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (coefficient, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((coefficient, exponent)) => (coefficient, exponent.parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let fractional = coefficient
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len());
+    let digits = coefficient.replace('.', "");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, "0".into(), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let exponent = exponent
+        .checked_sub(fractional as i64)?
+        .checked_add((digits.len() - significant.len()) as i64)?;
+    Some((negative, significant.into(), exponent))
 }
 
 fn case_operand(value: &Value) -> Option<&str> {
@@ -489,23 +547,26 @@ fn matches_term(term: &Value, actual: Option<&Value>, aws_parity: bool) -> bool 
         "anything-but" => operand
             .as_array()
             .map_or(value != operand, |items| !items.contains(value)),
-        "numeric" => value.as_f64().filter(|n| n.abs() <= 5e9).is_some_and(|n| {
-            operand.as_array().is_some_and(|items| {
-                items.as_chunks::<2>().0.iter().all(|parts| {
-                    let Some(bound) = parts[1].as_f64() else {
-                        return false;
-                    };
-                    match parts[0].as_str() {
-                        Some("=") => n == bound,
-                        Some("<") => n < bound,
-                        Some("<=") => n <= bound,
-                        Some(">") => n > bound,
-                        Some(">=") => n >= bound,
-                        _ => false,
-                    }
+        "numeric" => value
+            .as_number()
+            .and_then(comparable_number)
+            .is_some_and(|n| {
+                operand.as_array().is_some_and(|items| {
+                    items.as_chunks::<2>().0.iter().all(|parts| {
+                        let Some(bound) = parts[1].as_number().and_then(comparable_number) else {
+                            return false;
+                        };
+                        match parts[0].as_str() {
+                            Some("=") => n == bound,
+                            Some("<") => n < bound,
+                            Some("<=") => n <= bound,
+                            Some(">") => n > bound,
+                            Some(">=") => n >= bound,
+                            _ => false,
+                        }
+                    })
                 })
-            })
-        }),
+            }),
         _ => false,
     }
 }
@@ -667,6 +728,26 @@ mod tests {
         ] {
             assert!(validate(&json!({"field":[term]})).is_err());
         }
+    }
+
+    #[test]
+    fn numeric_comparison_preserves_significant_digits() {
+        let exact = from_str(r#"{"x":[{"numeric":["=",9007199254740994]}]}"#).unwrap();
+        validate(&exact).unwrap();
+        assert!(matches(&exact, &json!({"x":9007199254740994_u64})));
+        assert!(!matches(&exact, &json!({"x":9007199254740993_u64})));
+        let range = from_str(r#"{"x":[{"numeric":[">",1]}]}"#).unwrap();
+        assert!(!matches(&range, &json!({"x":9007199254740993_u64})));
+        let scientific = from_str(r#"{"x":[{"numeric":["=",1.00e300]}]}"#).unwrap();
+        validate(&scientific).unwrap();
+        assert!(matches(&scientific, &from_str(r#"{"x":1e300}"#).unwrap()));
+        let rounded = from_str(r#"{"x":[{"numeric":["=",9007199254740993.0]}]}"#).unwrap();
+        assert!(validate(&rounded).is_err());
+        let negated = from_str(r#"{"x":[{"anything-but":[9007199254740993,7]}]}"#).unwrap();
+        assert!(validate(&negated).is_err());
+        let literal = from_str(r#"{"x":[9007199254740993]}"#).unwrap();
+        validate(&literal).unwrap();
+        assert!(matches(&literal, &json!({"x":9007199254740993_u64})));
     }
 
     #[test]
