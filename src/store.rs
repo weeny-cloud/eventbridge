@@ -106,6 +106,16 @@ impl Database {
             .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
+    pub fn prepare_history_retention(&self) -> Result<()> {
+        self.with_connection(|db| {
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS events_by_age ON events(accepted,id);
+                 CREATE INDEX IF NOT EXISTS archive_events_by_event ON archive_events(event_id);",
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn start_checkpoints(&self, path: &Path) -> Result<std::sync::mpsc::Sender<()>> {
         let checkpoint = Connection::open(path)?;
         checkpoint.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
@@ -301,6 +311,11 @@ pub enum Command {
     Complete {
         outcome: CompletionReport,
     },
+    PruneHistory {
+        before: i64,
+        ids: Vec<String>,
+        expiry: Option<crate::retention::ArchiveExpiry>,
+    },
 }
 
 impl std::fmt::Debug for Command {
@@ -313,6 +328,7 @@ impl std::fmt::Debug for Command {
             Self::Claim { .. } => "Claim",
             Self::Dispatch { .. } => "Dispatch",
             Self::Complete { .. } => "Complete",
+            Self::PruneHistory { .. } => "PruneHistory",
         })
     }
 }
@@ -391,6 +407,11 @@ pub fn decode_event(raw: &str) -> serde_json::Result<Value> {
 
 pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Applied> {
     match command {
+        Command::PruneHistory {
+            before,
+            ids,
+            expiry,
+        } => crate::retention::prune(tx, before, &ids, expiry).map(Applied::Api),
         Command::Catalog(mutation) => catalog::write(tx, mutation).map(Applied::Api),
         Command::Archive(mutation) => crate::archive::write(tx, mutation, false).map(Applied::Api),
         Command::ArchiveAws(mutation) => {

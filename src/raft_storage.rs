@@ -1,4 +1,5 @@
-use crate::store::{self, Answer, Applied, Command, Database, SNAPSHOT_TABLES, decode, encode};
+use crate::raft_snapshot_io::{self, SnapshotData};
+use crate::store::{self, Answer, Applied, Command, Database, decode, encode};
 use anyhow::Result;
 use openraft::{
     BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, RaftLogReader,
@@ -9,18 +10,19 @@ use openraft::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
-    io::Cursor,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, Seek},
     ops::{Bound, RangeBounds},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
 };
 
-openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Applied);
+openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Applied, SnapshotData = SnapshotData);
 
 pub type Raft = openraft::Raft<TypeConfig>;
 type Membership = StoredMembership<u64, BasicNode>;
-type Meta = SnapshotMeta<u64, BasicNode>;
+pub(super) type Meta = SnapshotMeta<u64, BasicNode>;
 type StoreResult<T> = Result<T, StorageError<u64>>;
-type Table = Vec<Vec<Option<String>>>;
 
 fn storage_error(err: anyhow::Error) -> StorageError<u64> {
     StorageIOError::new(
@@ -35,6 +37,7 @@ fn storage_error(err: anyhow::Error) -> StorageError<u64> {
 pub struct Storage {
     writer: Database,
     reader: Database,
+    path: PathBuf,
     commits: tokio::sync::mpsc::Sender<CommitRequest>,
 }
 
@@ -49,6 +52,7 @@ impl Storage {
         Ok(Self {
             writer,
             reader,
+            path: path.to_owned(),
             commits,
         })
     }
@@ -72,58 +76,38 @@ impl Storage {
     }
 }
 
-fn get_bytes(db: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
+pub(super) fn get_bytes(db: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
     Ok(db
         .query_row("SELECT value FROM raft_meta WHERE key=?1", [key], |r| {
             r.get(0)
         })
         .optional()?)
 }
-fn put_bytes(db: &Connection, key: &str, value: &[u8]) -> Result<()> {
+pub(super) fn put_bytes(db: &Connection, key: &str, value: &[u8]) -> Result<()> {
     db.execute(
         "INSERT INTO raft_meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![key, value],
     )?;
     Ok(())
 }
-fn get<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
+pub(super) fn get<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
     get_bytes(db, key)?.map(|bytes| decode(&bytes)).transpose()
 }
-fn put<T: Serialize>(db: &Connection, key: &str, value: &T) -> Result<()> {
+pub(super) fn put<T: Serialize>(db: &Connection, key: &str, value: &T) -> Result<()> {
     put_bytes(db, key, &encode(value)?)
 }
 
-const SNAPSHOT_PART_BYTES: usize = 1024 * 1024;
-
-fn save_snapshot(tx: &rusqlite::Transaction<'_>, data: &[u8]) -> Result<()> {
-    tx.execute("DELETE FROM raft_meta WHERE key GLOB 'snapshot_part_*' OR key IN ('snapshot','snapshot_length')", [])?;
-    if data.len() <= SNAPSHOT_PART_BYTES {
-        return put_bytes(tx, "snapshot", data);
-    }
-    put(tx, "snapshot_length", &data.len())?;
-    for (index, part) in data.chunks(SNAPSHOT_PART_BYTES).enumerate() {
-        put_bytes(tx, &format!("snapshot_part_{index}"), part)?;
-    }
-    Ok(())
-}
-
-fn load_snapshot(db: &Connection) -> Result<Vec<u8>> {
-    if let Some(data) = get_bytes(db, "snapshot")? {
-        return Ok(data);
-    }
-    let len: usize =
-        get(db, "snapshot_length")?.ok_or_else(|| anyhow::anyhow!("snapshot data missing"))?;
-    let mut data = Vec::new();
-    for index in 0..len.div_ceil(SNAPSHOT_PART_BYTES) {
-        let part = get_bytes(db, &format!("snapshot_part_{index}"))?
-            .ok_or_else(|| anyhow::anyhow!("snapshot part {index} missing"))?;
-        anyhow::ensure!(
-            part.len() == (len - data.len()).min(SNAPSHOT_PART_BYTES),
-            "invalid snapshot part length"
-        );
-        data.extend_from_slice(&part);
-    }
-    Ok(data)
+fn temp_snapshot(dir: &Path) -> Result<File> {
+    let path = dir.join(format!(".raft-snapshot-{}", uuid::Uuid::new_v4()));
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    // The file is a transfer buffer. Committed snapshots live in SQLite.
+    fs::remove_file(path)?;
+    Ok(file)
 }
 
 enum LogWrite {
@@ -369,37 +353,33 @@ impl RaftStateMachine<TypeConfig> for Storage {
     async fn get_snapshot_builder(&mut self) -> Self {
         self.clone()
     }
-    async fn begin_receiving_snapshot(&mut self) -> StoreResult<Box<Cursor<Vec<u8>>>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
+    async fn begin_receiving_snapshot(&mut self) -> StoreResult<Box<SnapshotData>> {
+        let path = self.path.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            temp_snapshot(path.parent().unwrap_or(Path::new(".")))
+        })
+        .await
+        .map_err(|err| storage_error(err.into()))?
+        .map_err(storage_error)?;
+        Ok(Box::new(SnapshotData::Incoming(tokio::fs::File::from_std(
+            file,
+        ))))
     }
 
     async fn install_snapshot(
         &mut self,
         meta: &Meta,
-        snapshot: Box<Cursor<Vec<u8>>>,
+        snapshot: Box<SnapshotData>,
     ) -> StoreResult<()> {
         let meta = meta.clone();
-        let data = snapshot.into_inner();
+        let mut file: Box<dyn raft_snapshot_io::SnapshotSource> = match *snapshot {
+            SnapshotData::Incoming(file) => Box::new(file.into_std().await),
+            SnapshotData::Stored(snapshot) => Box::new(snapshot),
+        };
         self.run(move |db| {
-            let tables: BTreeMap<String, Table> = decode(&data)?;
+            file.rewind()?;
             let tx = db.transaction()?;
-            for (table, columns) in SNAPSHOT_TABLES.iter().chain(crate::archive::TABLES) {
-                tx.execute(&format!("DELETE FROM {table}"), [])?;
-                let rows = match tables.get(*table) {
-                    Some(rows) => rows,
-                    None if crate::archive::TABLES.iter().any(|(name, _)| name == table) => {
-                        continue;
-                    }
-                    None => anyhow::bail!("snapshot is missing {table}"),
-                };
-                let placeholders = vec!["?"; columns.split(',').count()].join(",");
-                let mut stmt = tx.prepare(&format!(
-                    "INSERT INTO {table}({columns}) VALUES({placeholders})"
-                ))?;
-                for row in rows {
-                    stmt.execute(rusqlite::params_from_iter(row))?;
-                }
-            }
+            crate::raft_snapshot::read(BufReader::new(&mut file), &tx)?;
             if let Some(id) = meta.last_log_id {
                 put(&tx, "applied", &id)?;
             } else {
@@ -407,7 +387,10 @@ impl RaftStateMachine<TypeConfig> for Storage {
             }
             put(&tx, "membership", &meta.last_membership)?;
             put(&tx, "snapshot_meta", &meta)?;
-            save_snapshot(&tx, &data)?;
+            file.rewind()?;
+            let mut writer = raft_snapshot_io::Writer::new(&tx)?;
+            std::io::copy(&mut file, &mut writer)?;
+            writer.finish()?;
             tx.commit()?;
             Ok(())
         })
@@ -415,23 +398,23 @@ impl RaftStateMachine<TypeConfig> for Storage {
     }
 
     async fn get_current_snapshot(&mut self) -> StoreResult<Option<Snapshot<TypeConfig>>> {
-        self.run(|db| {
-            let Some(meta) = get(db, "snapshot_meta")? else {
-                return Ok(None);
-            };
-            let data = load_snapshot(db)?;
-            Ok(Some(Snapshot {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(SnapshotData::open(&path)?.map(|(meta, snapshot)| Snapshot {
                 meta,
-                snapshot: Box::new(Cursor::new(data)),
+                snapshot: Box::new(snapshot),
             }))
         })
         .await
+        .map_err(|err| storage_error(err.into()))?
+        .map_err(storage_error)
     }
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for Storage {
     async fn build_snapshot(&mut self) -> StoreResult<Snapshot<TypeConfig>> {
-        self.run(|db| {
+        let path = self.path.clone();
+        self.run(move |db| {
             let tx = db.transaction()?;
             let last_log_id = get::<LogId<u64>>(&tx, "applied")?;
             let meta = Meta {
@@ -443,36 +426,16 @@ impl RaftSnapshotBuilder<TypeConfig> for Storage {
                     uuid::Uuid::new_v4()
                 ),
             };
-            let mut tables = BTreeMap::new();
-            for (table, columns) in SNAPSHOT_TABLES.iter().chain(crate::archive::TABLES) {
-                let cast = columns
-                    .split(',')
-                    .map(|column| format!("CAST({column} AS TEXT)"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let source = if *table == "attempts" {
-                    "ledger_attempts"
-                } else {
-                    table
-                };
-                let mut stmt = tx.prepare(&format!("SELECT {cast} FROM {source}"))?;
-                let count = stmt.column_count();
-                let rows = stmt
-                    .query_map([], |row| {
-                        (0..count)
-                            .map(|i| row.get(i))
-                            .collect::<rusqlite::Result<_>>()
-                    })?
-                    .collect::<rusqlite::Result<Table>>()?;
-                tables.insert(*table, rows);
-            }
-            let data = encode(&tables)?;
+            let mut writer = raft_snapshot_io::Writer::new(&tx)?;
+            crate::raft_snapshot::write(&mut writer, &tx)?;
+            writer.finish()?;
             put(&tx, "snapshot_meta", &meta)?;
-            save_snapshot(&tx, &data)?;
             tx.commit()?;
+            let (_, snapshot) = SnapshotData::open(&path)?
+                .ok_or_else(|| anyhow::anyhow!("committed snapshot missing"))?;
             Ok(Snapshot {
                 meta,
-                snapshot: Box::new(Cursor::new(data)),
+                snapshot: Box::new(snapshot),
             })
         })
         .await
@@ -482,7 +445,9 @@ impl RaftSnapshotBuilder<TypeConfig> for Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raft_snapshot_io::TEST_PART_BYTES as SNAPSHOT_PART_BYTES;
     use openraft::testing::{StoreBuilder, Suite};
+    use std::io::Write;
 
     struct Scratch(std::path::PathBuf);
 
@@ -591,29 +556,139 @@ mod tests {
     async fn snapshot_parts_replace_legacy_data_atomically() {
         let (_guard, store, _) = Builder.build().await.unwrap();
         store
-            .run(|db| {
+            .run(move |db| {
+                let write = |db: &Connection, data: &[u8]| -> Result<()> {
+                    let mut writer = raft_snapshot_io::Writer::new(db)?;
+                    writer.write_all(data)?;
+                    writer.finish()
+                };
+                let load = |db: &Connection| -> Result<Vec<u8>> {
+                    if let Some(bytes) = get_bytes(db, "snapshot")? {
+                        return Ok(bytes);
+                    }
+                    let len: usize = get(db, "snapshot_length")?.unwrap();
+                    let mut bytes = Vec::new();
+                    for index in 0..len.div_ceil(SNAPSHOT_PART_BYTES) {
+                        bytes.extend(get_bytes(db, &format!("snapshot_part_{index}"))?.unwrap());
+                    }
+                    Ok(bytes)
+                };
                 let tx = db.transaction()?;
                 put_bytes(&tx, "snapshot", b"legacy")?;
                 tx.commit()?;
-                assert_eq!(load_snapshot(db)?, b"legacy");
+                assert_eq!(load(db)?, b"legacy");
                 let data = vec![42; SNAPSHOT_PART_BYTES * 2 + 37];
                 let tx = db.transaction()?;
-                save_snapshot(&tx, &data)?;
+                write(&tx, &data)?;
                 tx.commit()?;
-                assert_eq!(load_snapshot(db)?, data);
+                assert_eq!(load(db)?, data);
                 let tx = db.transaction()?;
-                save_snapshot(&tx, b"replacement")?;
+                write(&tx, b"replacement")?;
                 tx.rollback()?;
-                assert_eq!(load_snapshot(db)?, data);
+                assert_eq!(load(db)?, data);
                 let tx = db.transaction()?;
-                save_snapshot(&tx, b"small")?;
+                write(&tx, b"small")?;
                 tx.commit()?;
-                assert_eq!(load_snapshot(db)?, b"small");
+                assert_eq!(load(db)?, b"small");
                 assert!(get_bytes(db, "snapshot_part_0")?.is_none());
                 Ok(())
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn installs_large_legacy_snapshots_and_keeps_previous_state_on_error() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_guard, mut store, _) = Builder.build().await?;
+        let mut contents = serde_json::json!({
+            "attempts": [], "buses": [], "deliveries": [], "rules": [], "targets": [],
+            "events": [["legacy-event", "default", "1", serde_json::json!({"detail":"a".repeat(SNAPSHOT_PART_BYTES * 2)}).to_string()]]
+        });
+        let legacy = serde_json::to_vec(&contents)?;
+        let mut received = store.begin_receiving_snapshot().await?;
+        for part in legacy.chunks(128 * 1024) {
+            received.write_all(part).await?;
+        }
+        received.flush().await?;
+        let meta = Meta {
+            last_log_id: None,
+            last_membership: StoredMembership::default(),
+            snapshot_id: "legacy".to_string(),
+        };
+        store.install_snapshot(&meta, received).await?;
+        let mut saved = store.get_current_snapshot().await?.unwrap();
+        let mut round_trip = Vec::new();
+        saved.snapshot.read_to_end(&mut round_trip).await?;
+        assert_eq!(round_trip, legacy);
+        let mut rebuilt = store.build_snapshot().await?;
+        let mut current = Vec::new();
+        rebuilt.snapshot.read_to_end(&mut current).await?;
+        let current: serde_json::Value = serde_json::from_slice(&current)?;
+        assert_eq!(current["events"], contents["events"]);
+        assert_eq!(current["archives"], serde_json::json!([]));
+
+        // The last table fails after the incoming event is inserted. Both the
+        // stored snapshot and the visible state must keep their previous versions.
+        contents["events"][0][0] = serde_json::json!("replaced");
+        let mut malformed = serde_json::to_vec(&contents)?;
+        malformed.pop();
+        malformed.extend_from_slice(br#","targets":[["too few columns"]]}"#);
+        let mut received = store.begin_receiving_snapshot().await?;
+        received.write_all(&malformed).await?;
+        received.flush().await?;
+        assert!(store.install_snapshot(&meta, received).await.is_err());
+        assert_eq!(
+            store.get_current_snapshot().await?.unwrap().meta,
+            rebuilt.meta
+        );
+        store
+            .run(|db| {
+                let id: String = db.query_row("SELECT id FROM events", [], |row| row.get(0))?;
+                assert_eq!(id, "legacy-event");
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reads_a_large_single_blob_across_a_snapshot_replacement() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        let (_guard, mut store, _) = Builder.build().await?;
+        let old = store
+            .run(|db| {
+                let meta = Meta {
+                    last_log_id: None,
+                    last_membership: StoredMembership::default(),
+                    snapshot_id: "existing".to_string(),
+                };
+                let tx = db.transaction()?;
+                put(&tx, "snapshot_meta", &meta)?;
+                let mut bytes = vec![18u8; SNAPSHOT_PART_BYTES];
+                bytes.extend_from_slice(b"boundary");
+                put_bytes(&tx, "snapshot", &bytes)?;
+                tx.commit()?;
+                Ok(bytes)
+            })
+            .await?;
+        let mut saved = store.get_current_snapshot().await?.unwrap();
+        let mut replacement = store.build_snapshot().await?;
+        assert_ne!(saved.meta.snapshot_id, replacement.meta.snapshot_id);
+        let tail = saved.snapshot.seek(std::io::SeekFrom::End(-10)).await?;
+        let mut bytes = [0u8; 10];
+        saved.snapshot.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, &old[tail as usize..]);
+        saved.snapshot.seek(std::io::SeekFrom::Start(0)).await?;
+        let mut all = Vec::new();
+        saved.snapshot.read_to_end(&mut all).await?;
+        assert_eq!(all, old);
+        let mut contents = Vec::new();
+        replacement.snapshot.read_to_end(&mut contents).await?;
+        assert!(serde_json::from_slice::<serde_json::Value>(&contents).is_ok());
+        Ok(())
     }
 
     #[test]
