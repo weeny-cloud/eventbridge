@@ -109,6 +109,9 @@ impl InputTransformer {
             }
             escaped = quoted && !escaped && c == '\\';
         }
+        if out.len() > MAX_OUTPUT {
+            return None;
+        }
         // Embedded values were individually encoded. Deserializing the outer
         // value also catches missing separators or placeholders outside values.
         serde_json::from_str::<&serde_json::value::RawValue>(&out).ok()?;
@@ -134,5 +137,16 @@ mod tests {
             serde_json::from_str::<Value>(&rendered).unwrap(),
             json!({"ids":[1,2],"message":"Note: text \"quoted\"","rule":"rule"})
         );
+    }
+    #[test]
+    fn output_limit_includes_the_template_suffix() {
+        let transformer: InputTransformer = serde_json::from_value(json!({
+            "InputPathsMap":{"text":"$.text"},
+            "InputTemplate":"<text>  "
+        }))
+        .unwrap();
+        // The string plus its JSON quotes fills the limit before adding the suffix.
+        let event = json!({"text":"x".repeat(MAX_OUTPUT - 2)});
+        assert!(transformer.render(&event, "rule/example", 0).is_none());
     }
 }
